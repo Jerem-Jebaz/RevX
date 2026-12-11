@@ -1,0 +1,39 @@
+name: windows-test-build
+
+on:
+  push:
+    branches: ['test/windows-real-boot']
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build CLI with real-windows-boot
+        run: cargo build --release --locked --features real-windows-boot -p nousb
+      - name: Verify CLI doctor output
+        run: ./target/release/nousb.exe doctor
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        run: npx --yes pnpm@10.18.3 install --frozen-lockfile
+      - name: Build Desktop with real-boot
+        working-directory: apps/desktop
+        run: npx --yes pnpm@10.18.3 tauri build --features real-boot -- --locked
+      - name: Collect Windows executables
+        shell: bash
+        run: |
+          mkdir -p dist-windows
+          cp target/release/nousb.exe dist-windows/nousb.exe
+          find apps/desktop/src-tauri/target/release -maxdepth 1 -name '*.exe' -exec cp {} dist-windows/ \;
+          ls -lh dist-windows/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nousb-windows-real-boot
+          path: dist-windows/*
+          retention-days: 7
+          if-no-files-found: error
