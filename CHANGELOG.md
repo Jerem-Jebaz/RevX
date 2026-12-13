@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-14
+
+### Added
+
+- Windows 11 Setup staging from Linux. RevX reads a user-supplied UDF ISO, verifies copies on an existing FAT32 partition on a separate disk, splits oversize Windows images, and arms Microsoft's boot loader once using its media BCD.
+- Support for compatible NixOS live ISOs through the custom ISO picker. RevX uses the ISO's GRUB loader and supplies a staging-volume mount to its systemd initramfs.
+- **Restart into installer** in the desktop app. A typed confirmation and firmware readback are required.
+
+### Verified
+
+- Completed Nobara 44 → Windows 11 Education N 25H2 → NixOS 26.11 GNOME in one QEMU/OVMF VM using the desktop app on both source systems. Each installed OS cold-booted with the staging disk disconnected. See [Physical Testing](docs/PHYSICAL_TESTING.md#v012-desktop-switch-verification).
+- Standard builds continue to block firmware changes. The Windows 11 target requires Linux, an empty separate FAT32 staging partition, and `wimlib-imagex`. The tested NixOS path requires FAT32 staging and Secure Boot disabled. Physical laptop compatibility needs separate testing.
+
 ## [0.1.1] - 2026-12-13
 
 ### Added

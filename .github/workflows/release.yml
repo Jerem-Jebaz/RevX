@@ -79,6 +79,10 @@ jobs:
             mkdir -p "dist/$name"
             cp "$cli" "apps/desktop/src-tauri/target/release/${{ matrix.desktop }}" \
               README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md docs/PHYSICAL_TESTING.md "dist/$name/"
+            loader="apps/desktop/src-tauri/target/release/WebView2Loader.dll"
+            if [ "${{ matrix.archive }}" = "zip" ] && [ -f "$loader" ]; then
+              cp "$loader" "dist/$name/"
+            fi
             if [ "${{ matrix.archive }}" = "zip" ]; then
               (cd dist && 7z a "$name.zip" "$name" >/dev/null)
             else
@@ -114,6 +118,7 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
             --draft \
             --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
-            --notes "Includes the CLI and portable desktop app for Windows and Linux. Archives ending in -boot-enabled can arm a one-time Linux installer boot on compatible UEFI hosts after preflight, elevation, and typed confirmation. Other archives are the safe edition. Windows Setup is preview-only. Physical firmware and staging-volume compatibility still require testing. Unsigned artifacts include provenance attestations and SHA256SUMS."
+            --notes-from-tag

@@ -7,7 +7,7 @@ The CLI/TUI and Tauri desktop app ship in the same release archives and follow t
 A tag is cut only when all of these pass on the tagged commit:
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` on Ubuntu and Windows (the `ci` workflow).
-- Standard archives use default features. Separately named `boot-enabled` archives explicitly enable the corresponding Windows or Linux one-shot CLI feature and the desktop's `real-boot` feature. The workflow checks the packaged CLI's feature status and confirms Windows Setup remains preview-only.
+- Standard archives use default features. Separately named `boot-enabled` archives enable the corresponding Windows or Linux one-shot CLI feature and the desktop's `real-boot` feature. The workflow checks the packaged CLI's feature status and confirms the Windows Setup plan stays blocked when no ISO is supplied.
 - `docs/VM_ONE_SHOT.md` evidence is current for any change that touches the planner, the executor gate, or a boot backend model.
 
 ## Build and Provenance (automated today)
@@ -15,10 +15,10 @@ A tag is cut only when all of these pass on the tagged commit:
 `.github/workflows/release.yml` runs on `v*` tags and:
 
 1. Builds the CLI and portable Tauri desktop in both editions on `ubuntu-latest` and `windows-latest` with locked dependencies.
-2. Packages both executables with the README, licenses, changelog, safety model, and physical testing guide. The workspace is licensed `Apache-2.0 OR MIT`.
+2. Packages both executables with the README, licenses, changelog, safety model, and physical testing guide. Windows packages include the WebView2 loader DLL when the desktop build produces it. The workspace is licensed `Apache-2.0 OR MIT`.
 3. Writes `SHA256SUMS` over all archives.
 4. Creates GitHub build-provenance attestations (SLSA v1 via `actions/attest-build-provenance`) for every archive. Verify with `gh attestation verify <archive> --repo jebarson-caleb/RevX`.
-5. Publishes a draft GitHub release, which a maintainer reviews before publishing.
+5. Creates a draft GitHub release with notes from the annotated tag. The maintainer reviews the release before publishing.
 
 The portable desktop requires WebView2 on Windows or WebKitGTK 4.1 on Linux. The archives target x86-64 PCs. See [Physical Testing](PHYSICAL_TESTING.md) for host and installer requirements.
 
