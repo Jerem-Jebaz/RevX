@@ -102,6 +102,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -117,7 +120,6 @@ jobs:
             exit 0
           fi
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --draft \
             --title "NoUSB OS Switcher $GITHUB_REF_NAME" \
