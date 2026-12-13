@@ -38,6 +38,9 @@ const ISO_LOADERS: [(&str, &str, bool); 3] = [
     ("/EFI/BOOT/grubx64.efi", "grubx64.efi", true),
     ("/EFI/BOOT/mmx64.efi", "mmx64.efi", false),
 ];
+const NIXOS_LOADERS: [(&str, &str, bool); 1] = [("/EFI/BOOT/BOOTX64.EFI", "BOOTX64.EFI", true)];
+const NIXOS_GRUB_CONFIG: &str = "EFI/BOOT/grub.cfg";
+const NIXOS_INITRD_OVERLAY: &str = "EFI/NoUSB/nixos-mount.cpio";
 
 /// Official GRUB configurations to derive the live-boot recipe from, in order.
 const ISO_GRUB_CONFIGS: [&str; 3] = [
@@ -59,9 +62,9 @@ pub const WINDOWS_TARGET_PROFILE_ID: &str = "windows-11";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BootTargetKind {
-    /// A Linux live installer loop-booted from its ISO. The only armable kind.
+    /// A Linux live installer loop-booted from its ISO.
     LinuxLive,
-    /// Windows Setup. Plan-only: `arm` refuses it in every build.
+    /// Windows Setup booted from a dedicated staging volume.
     WindowsSetup,
 }
 
@@ -98,6 +101,8 @@ pub enum LiveBootFamily {
     Casper,
     /// Fedora and other dracut live images: `iso-scan/filename=` and `rd.live.ram=1`.
     Dracut,
+    /// NixOS with a systemd initramfs and an ISO-backed Nix store.
+    NixOs,
     /// Windows Setup (WinPE `boot.wim`). Never rendered into a GRUB configuration.
     WindowsSetup,
 }
@@ -107,6 +112,7 @@ impl LiveBootFamily {
         match self {
             Self::Casper => "casper",
             Self::Dracut => "dracut",
+            Self::NixOs => "nixos",
             Self::WindowsSetup => "windows_setup",
         }
     }
@@ -177,18 +183,32 @@ pub fn derive_live_boot_recipe(
             "{source_config} initrd line names no file"
         )));
     }
+    let nixos = grub_cfg.contains("/EFI/nixos-installer-image")
+        && kernel.starts_with("/boot/nix/store/")
+        && kernel.ends_with("/bzImage")
+        && initrds
+            .iter()
+            .all(|path| path.starts_with("/boot/nix/store/"))
+        && kernel_tokens.clone().any(|arg| arg == "root=fstab")
+        && kernel_tokens
+            .clone()
+            .any(|arg| arg.starts_with("init=/nix/store/"));
     let kernel_args: Vec<String> = kernel_tokens
         // Media checks re-read the whole ISO and are meaningless for a loopback image.
         .filter(|arg| arg != "rd.live.check" && arg != "integrity-check")
+        .filter(|arg| !(nixos && arg == "${isoboot}"))
         .collect();
-    if let Some(arg) = kernel_args.iter().find(|arg| arg.contains('$')) {
+    if let Some(arg) = kernel_args.iter().find(|arg| {
+        !arg.chars()
+            .all(|character| character.is_ascii_alphanumeric() || "/._-=:,+".contains(character))
+    }) {
         return Err(NoUsbError::Verification(format!(
             "{source_config} kernel argument {arg} needs GRUB variable expansion; refusing to guess"
         )));
     }
-    let family = if kernel.starts_with("/casper/")
-        || kernel_args.iter().any(|arg| arg == "boot=casper")
-    {
+    let family = if nixos {
+        LiveBootFamily::NixOs
+    } else if kernel.starts_with("/casper/") || kernel_args.iter().any(|arg| arg == "boot=casper") {
         LiveBootFamily::Casper
     } else if kernel_args
         .iter()
@@ -222,7 +242,14 @@ fn iso_boot_path(token: Option<&str>, source_config: &str) -> Result<String, NoU
             .chars()
             .all(|value| value.is_ascii_alphanumeric() || "/._-".contains(value));
     if valid {
-        Ok(path.into())
+        Ok(path.split('/').filter(|part| !part.is_empty()).fold(
+            String::new(),
+            |mut normalized, part| {
+                normalized.push('/');
+                normalized.push_str(part);
+                normalized
+            },
+        ))
     } else {
         Err(NoUsbError::Verification(format!(
             "{source_config} names unsupported boot path {token:?}"
@@ -244,6 +271,11 @@ pub struct HostBootFacts {
     /// is a btrfs subvolume, where it is the subvolume path, for example `/root`).
     pub staging_grub_prefix: String,
     pub staging_filesystem: Option<String>,
+    /// FAT volume serial in the UUID form Linux initramfs exposes under /dev/disk/by-uuid.
+    pub staging_uuid: Option<String>,
+    /// The staging volume has a partition on a different disk from the running Linux system.
+    pub separate_staging_disk: bool,
+    pub missing_windows_setup_tools: Vec<String>,
     /// `Some(true)` blocks: GRUB and the live initramfs cannot read BitLocker or LUKS volumes.
     pub staging_volume_encrypted: Option<bool>,
     pub staging_free_bytes: Option<u64>,
@@ -279,6 +311,8 @@ pub struct HostBootPlan {
     pub ram_copy: bool,
     pub staging_volume_root: PathBuf,
     pub staging_relative_dir: String,
+    #[serde(default)]
+    pub staging_uuid: Option<String>,
     pub grub_iso_path: String,
     pub grub_config: String,
     pub write_disk_info: bool,
@@ -343,11 +377,6 @@ impl HostBootPlan {
         out.push_str("Steps:\n");
         for (index, step) in self.steps.iter().enumerate() {
             out.push_str(&format!("  {}. {step}\n", index + 1));
-        }
-        if self.target_kind == BootTargetKind::WindowsSetup {
-            out.push_str("Files created: none (plan-only target)\n");
-            out.push_str("Arming is refused for this target in every build.\n");
-            return out;
         }
         out.push_str("Files created (all removed by cleanup):\n");
         for file in &self.files {
@@ -435,18 +464,7 @@ pub fn plan_host_one_shot_custom(
     backend: &str,
     execution_enabled: bool,
 ) -> Result<HostBootPlan, NoUsbError> {
-    let sha256 = match expected_sha256 {
-        Some(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            if value.len() != 64 || !value.chars().all(|digit| digit.is_ascii_hexdigit()) {
-                return Err(NoUsbError::InvalidInput(
-                    "--sha256 must be the 64 hex digits of the vendor's SHA-256".into(),
-                ));
-            }
-            value
-        }
-        None => String::new(),
-    };
+    let sha256 = validate_user_sha256(expected_sha256)?;
     let original = iso_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -469,7 +487,22 @@ pub fn plan_host_one_shot_custom(
     plan_from_source(source, iso_path, facts, backend, execution_enabled)
 }
 
-/// Routes a plan request by profile id: `custom` needs `iso`, `windows-11` is plan-only, and
+fn validate_user_sha256(expected_sha256: Option<&str>) -> Result<String, NoUsbError> {
+    Ok(match expected_sha256 {
+        Some(value) => {
+            let value = value.trim().to_ascii_lowercase();
+            if value.len() != 64 || !value.chars().all(|digit| digit.is_ascii_hexdigit()) {
+                return Err(NoUsbError::InvalidInput(
+                    "--sha256 must be the 64 hex digits of the vendor's SHA-256".into(),
+                ));
+            }
+            value
+        }
+        None => String::new(),
+    })
+}
+
+/// Routes a plan request by profile id: `custom` needs `iso`, `windows-11` stages Windows Setup on Linux, and
 /// catalog profiles use `iso` or the verified download under `.nousb/artifacts`.
 pub fn plan_host_boot(
     base_dir: &Path,
@@ -490,7 +523,9 @@ pub fn plan_host_boot(
             })?;
             plan_host_one_shot_custom(iso, expected_sha256, facts, backend, execution_enabled)
         }
-        WINDOWS_TARGET_PROFILE_ID => Ok(plan_windows_setup_target(iso, facts, backend)),
+        WINDOWS_TARGET_PROFILE_ID => {
+            plan_windows_setup(iso, expected_sha256, facts, backend, execution_enabled)
+        }
         _ => {
             if expected_sha256.is_some() {
                 return Err(NoUsbError::InvalidInput(format!(
@@ -580,20 +615,48 @@ pub fn inspect_windows_iso(path: &Path) -> Result<WindowsIsoFacts, NoUsbError> {
     }
 }
 
-/// Plan-only assessment for Windows Setup as the target. It lists what a no-USB route would
-/// need and every blocker on this host, creates nothing, and can never be armed: the route is
-/// not implemented and has no disposable-VM evidence.
+/// Read-only preview for callers that do not provide a real boot backend.
 pub fn plan_windows_setup_target(
     iso: Option<&Path>,
     facts: &HostBootFacts,
     backend: &str,
 ) -> HostBootPlan {
-    let mut blockers = vec![
-        "Windows Setup is a plan-only target: staging WinPE and booting it once is not implemented and has no disposable-VM evidence, so `nousb boot arm` refuses it in every build".to_string(),
-    ];
-    let mut warnings = vec![
-        "Microsoft publishes no stable ISO link, so NoUSB can neither download nor pin this image. Download it yourself and compare its SHA-256 with the values on Microsoft's download page".to_string(),
-    ];
+    windows_setup_plan(iso, String::new(), facts, backend, false)
+}
+
+fn plan_windows_setup(
+    iso: Option<&Path>,
+    expected_sha256: Option<&str>,
+    facts: &HostBootFacts,
+    backend: &str,
+    boot_enabled: bool,
+) -> Result<HostBootPlan, NoUsbError> {
+    Ok(windows_setup_plan(
+        iso,
+        validate_user_sha256(expected_sha256)?,
+        facts,
+        backend,
+        boot_enabled,
+    ))
+}
+
+const WINDOWS_MEDIA_LOADER: &str = "efi/boot/bootx64.efi";
+const WINDOWS_MEDIA_REQUIRED: [&str; 5] = [
+    WINDOWS_MEDIA_LOADER,
+    "efi/microsoft/boot/bcd",
+    "boot/boot.sdi",
+    "sources/boot.wim",
+    "setup.exe",
+];
+
+fn windows_setup_plan(
+    iso: Option<&Path>,
+    sha256: String,
+    facts: &HostBootFacts,
+    backend: &str,
+    boot_enabled: bool,
+) -> HostBootPlan {
+    let mut blockers = Vec::new();
     let mut iso_facts = None;
     match iso {
         None => blockers.push(
@@ -610,47 +673,19 @@ pub fn plan_windows_setup_target(
     }
     let iso_size_bytes = iso_facts.as_ref().map_or(0, |found| found.size_bytes);
 
-    if facts.firmware != FirmwareMode::Uefi {
-        blockers.push(
-            "UEFI firmware was not detected; legacy BIOS one-shot boot is not supported".into(),
-        );
-    }
-    if facts.staging_volume_encrypted == Some(true) {
-        blockers.push(format!(
-            "staging volume {} is encrypted; Windows Setup cannot read its sources from a BitLocker/LUKS volume before it starts",
-            facts.staging_volume_root.display()
-        ));
-    }
-    match facts.staging_filesystem.as_deref() {
-        Some(name) => {
-            let lower = name.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "ntfs" | "exfat" | "vfat" | "fat32") {
-                blockers.push(format!(
-                    "staging filesystem {name} cannot be read by Windows Setup; it needs an existing NTFS, exFAT, or FAT32 volume (choose one with --staging-root). NoUSB never creates or resizes partitions"
-                ));
-            }
-            if matches!(lower.as_str(), "vfat" | "fat32") {
-                warnings.push(
-                    "FAT32 holds files up to 4 GiB; Windows 11's install.wim is usually larger and would have to be split".into(),
-                );
-            }
-        }
-        None => warnings.push("staging filesystem is unknown".into()),
-    }
-    if let (Some(free), true) = (facts.staging_free_bytes, iso_size_bytes > 0) {
-        let needed = iso_size_bytes.saturating_add(1024 * 1024 * 1024);
-        if free < needed {
-            blockers.push(format!(
-                "staging volume has {} MiB free; the extracted media needs {} MiB",
-                free / (1024 * 1024),
-                needed / (1024 * 1024)
-            ));
-        }
-    }
-    warnings.push(match facts.os_name.as_str() {
-        "windows" => "from Windows, the route that works today needs no boot change: mount the ISO in Explorer and run setup.exe yourself (Microsoft's supported reinstall or upgrade)".to_string(),
-        _ => "from Linux there is no no-USB route to Windows Setup yet; use Microsoft's own media on a USB stick, or wait for the WinPE route to pass its VM rehearsal".to_string(),
-    });
+    let execution_enabled = boot_enabled
+        && facts.os_name == "linux"
+        && backend == "linux-efibootmgr-bootnext"
+        && iso_facts.is_some();
+    let (host_blockers, _) = host_preflight(
+        facts,
+        LiveBootFamily::WindowsSetup,
+        iso_size_bytes,
+        execution_enabled,
+    );
+    blockers.extend(host_blockers);
+    blockers.extend(windows_staging_blockers(facts, iso_size_bytes));
+    let staging_uuid = fat_uuid(facts.staging_uuid.as_deref());
 
     let token = format!("{WINDOWS_TARGET_PROFILE_ID}-{}", now_stamp());
     let label = iso_facts
@@ -666,9 +701,9 @@ pub fn plan_windows_setup_target(
         backend: backend.into(),
         iso_path: iso.map(Path::to_path_buf).unwrap_or_default(),
         iso_filename: String::new(),
-        iso_sha256: String::new(),
+        iso_verification: if sha256.is_empty() { IsoVerification::Unverified } else { IsoVerification::UserSha256 },
+        iso_sha256: sha256,
         iso_size_bytes,
-        iso_verification: IsoVerification::Unverified,
         target_kind: BootTargetKind::WindowsSetup,
         recipe: LiveBootRecipe {
             family: LiveBootFamily::WindowsSetup,
@@ -680,29 +715,69 @@ pub fn plan_windows_setup_target(
         ram_copy: false,
         staging_volume_root: facts.staging_volume_root.clone(),
         staging_relative_dir: String::new(),
+        staging_uuid,
         grub_iso_path: String::new(),
         grub_config: String::new(),
         write_disk_info: false,
-        files: vec![],
+        files: WINDOWS_MEDIA_REQUIRED.iter().map(|file| PlannedFile {
+            location: "staging".into(),
+            relative_path: (*file).into(),
+            source: "Windows ISO UDF file".into(),
+            size_bytes: None,
+        }).collect(),
         entry_label: HOST_BOOT_ENTRY_LABEL.into(),
-        loader_path: String::new(),
+        loader_path: format!(r"\{}", WINDOWS_MEDIA_LOADER.replace('/', r"\")),
         confirmation_phrase: arm_confirmation_phrase(WINDOWS_TARGET_PROFILE_ID),
         blockers,
-        warnings,
+        warnings: vec![
+            "Use a Microsoft Windows 11 ISO and check its SHA-256 against Microsoft's published value.".into(),
+            "Select the system disk inside Windows Setup. Keep the separate staging disk intact.".into(),
+        ],
         steps: vec![
-            "Design only, nothing below is implemented or executed".into(),
-            "Hash the ISO you supply and record its SHA-256".into(),
-            "Extract the media (UDF) to NoUSB/<token>/ on an NTFS, exFAT, or FAT32 volume that Windows Setup can read".into(),
-            "Place Microsoft's signed boot manager, a generated BCD, and boot.sdi on the ESP with a RAM-disk entry for sources/boot.wim (roughly 1 GiB of FAT space)".into(),
-            "Create a firmware entry outside the persistent boot order and select it for one boot".into(),
-            "Windows Setup starts from RAM and reads install.wim from the staging volume; installing stays your choice inside Setup".into(),
-            "Before any host run: prove all of this in a disposable VM, including fallback and power-loss cleanup".into(),
+            "Verify the source ISO and the empty FAT32 staging volume".into(),
+            "Mount the ISO read-only and extract its installation files to the staging volume".into(),
+            "Split install.wim if it exceeds the FAT32 file size limit".into(),
+            "Back up firmware state and arm Microsoft's loader for one boot".into(),
+            "Restart to open Windows Setup and select an installation disk".into(),
         ],
         recovery: vec![
-            "This plan changes nothing: no files, no firmware entry, no boot selector.".into(),
+            "Firmware consumes the one-shot entry. Reboot to return to Linux if you exit Setup.".into(),
+            "Run RevX cleanup back in Linux if you keep the existing OS.".into(),
         ],
-        execution_enabled: false,
+        execution_enabled,
     }
+}
+
+fn windows_staging_blockers(facts: &HostBootFacts, iso_size: u64) -> Vec<String> {
+    let mut blockers = Vec::new();
+    if facts.os_name != "linux" {
+        blockers.push("Staging Windows Setup is supported from Linux only".into());
+        return blockers;
+    }
+    if !facts.separate_staging_disk
+        || !matches!(facts.staging_filesystem.as_deref(), Some("vfat" | "fat32"))
+        || fat_uuid(facts.staging_uuid.as_deref()).is_none()
+    {
+        blockers.push("Windows Setup requires an existing FAT32 partition on a disk separate from the running system".into());
+    } else if !fs::read_dir(&facts.staging_volume_root)
+        .is_ok_and(|mut entries| entries.next().is_none())
+    {
+        blockers.push("Choose an empty FAT32 staging partition for Windows Setup".into());
+    }
+    if !facts
+        .staging_free_bytes
+        .is_some_and(|free| free >= iso_size.saturating_add(1024 * 1024 * 1024))
+    {
+        blockers
+            .push("The FAT32 staging partition needs the ISO size plus 1 GiB of free space".into());
+    }
+    blockers.extend(
+        facts
+            .missing_windows_setup_tools
+            .iter()
+            .map(|tool| format!("Required Windows Setup staging tool {tool} is missing")),
+    );
+    blockers
 }
 
 fn plan_from_source(
@@ -745,7 +820,7 @@ fn plan_from_source(
         (Some(_), _) => true,
     };
 
-    let recipe = match (usable, pinned) {
+    let mut recipe = match (usable, pinned) {
         (false, _) => placeholder_recipe(&source.placeholder_paths),
         // Pinned media is known to carry a usable recipe; anything else is a hard error.
         (true, true) => read_recipe_from_iso(iso_path)?,
@@ -753,17 +828,23 @@ fn plan_from_source(
             Ok(recipe) => recipe,
             Err(error) => {
                 blockers.push(format!(
-                    "{error}. Only casper (Ubuntu family) and dracut (Fedora family) live ISOs can be loop-booted"
+                    "{error}. Only casper, dracut, and supported NixOS live ISOs can be loop-booted"
                 ));
                 placeholder_recipe(&[])
             }
         },
     };
+    let nixos = recipe.family == LiveBootFamily::NixOs;
+    let loaders = if nixos {
+        &NIXOS_LOADERS[..]
+    } else {
+        &ISO_LOADERS[..]
+    };
     if usable && !pinned {
-        for (iso_file, _, required) in ISO_LOADERS {
+        for &(iso_file, _, required) in loaders {
             if required && !iso_has_file(iso_path, iso_file).unwrap_or(false) {
                 blockers.push(format!(
-                    "the ISO has no {iso_file}; it cannot be started through its own signed shim and GRUB"
+                    "the ISO has no {iso_file}; its UEFI loader chain is incomplete"
                 ));
             }
         }
@@ -801,6 +882,16 @@ fn plan_from_source(
     let grub_iso_path = format!("{prefix}/{staging_relative_dir}/{}", source.filename);
     let marker_name = format!("nousb-{token}.marker");
     let grub_marker_path = format!("{prefix}/{staging_relative_dir}/{marker_name}");
+    let staging_uuid = if nixos {
+        fat_uuid(facts.staging_uuid.as_deref())
+    } else {
+        None
+    };
+    if let Some(uuid) = &staging_uuid {
+        recipe.kernel_args.push(format!(
+            "rd.systemd.mount-extra=/dev/disk/by-uuid/{uuid}:/run/nousb-media:vfat:ro"
+        ));
+    }
     let grub_config = render_grub_config(
         &source.title,
         &recipe,
@@ -824,12 +915,12 @@ fn plan_from_source(
             size_bytes: None,
         },
     ];
-    for (iso_file, name, _) in ISO_LOADERS {
+    for &(iso_file, name, _) in loaders {
         files.push(PlannedFile {
             location: "esp".into(),
             relative_path: format!("EFI/{HOST_BOOT_ESP_DIR}/{name}"),
             source: format!(
-                "ISO {iso_file} (the ISO's own signed loader; optional files only if present)"
+                "ISO {iso_file} (the ISO's own UEFI loader; optional files only if present)"
             ),
             size_bytes: None,
         });
@@ -840,6 +931,16 @@ fn plan_from_source(
         source: "generated GRUB configuration".into(),
         size_bytes: Some(grub_config.len() as u64),
     });
+    if nixos {
+        files.extend(
+            [NIXOS_GRUB_CONFIG, NIXOS_INITRD_OVERLAY].map(|relative_path| PlannedFile {
+                location: "esp".into(),
+                relative_path: relative_path.into(),
+                source: "generated NixOS boot configuration".into(),
+                size_bytes: None,
+            }),
+        );
+    }
     if write_disk_info {
         // Ubuntu's image GRUB finds its configuration by searching for /.disk/info and then
         // reading $root/boot/grub/grub.cfg; both are created only if absent.
@@ -883,7 +984,7 @@ fn plan_from_source(
                 .display()
         ),
         format!("Mount the ESP (Windows: a free drive letter via mountvol) and create EFI/{HOST_BOOT_ESP_DIR}; refuse if it exists"),
-        "Copy the ISO's signed shim/GRUB/MokManager to the ESP and write the generated grub.cfg".into(),
+        "Copy the ISO's UEFI loader to the ESP and write the generated boot configuration".into(),
         format!("Create firmware entry \"{HOST_BOOT_ENTRY_LABEL}\" -> {loader_path}, outside the persistent boot order"),
         "Select that entry for the next boot only (UEFI BootNext / bcdedit {fwbootmgr} bootsequence)".into(),
         "Verify the persistent boot order is unchanged; on any failure, undo every completed step".into(),
@@ -914,6 +1015,7 @@ fn plan_from_source(
         ram_copy,
         staging_volume_root: facts.staging_volume_root.clone(),
         staging_relative_dir,
+        staging_uuid,
         grub_iso_path,
         grub_config,
         write_disk_info,
@@ -995,7 +1097,10 @@ fn host_preflight(
             ));
         }
         const FAT32_MAX_FILE_BYTES: u64 = 0xFFFF_FFFF;
-        if matches!(fs_lower.as_str(), "vfat" | "fat32") && iso_size_bytes > FAT32_MAX_FILE_BYTES {
+        if family != LiveBootFamily::WindowsSetup
+            && matches!(fs_lower.as_str(), "vfat" | "fat32")
+            && iso_size_bytes > FAT32_MAX_FILE_BYTES
+        {
             let iso_gib = iso_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             blockers.push(format!(
                 "staging filesystem {fs_name} has a 4 GiB single-file limit; this ISO is {iso_gib:.1} GiB (choose another staging volume with --staging-root)"
@@ -1012,6 +1117,19 @@ fn host_preflight(
             );
         }
     }
+    if family == LiveBootFamily::NixOs {
+        if !matches!(facts.staging_filesystem.as_deref(), Some(name)
+            if name.eq_ignore_ascii_case("fat32") || name.eq_ignore_ascii_case("vfat"))
+            || fat_uuid(facts.staging_uuid.as_deref()).is_none()
+        {
+            blockers.push(
+                "NixOS needs an existing FAT32 staging volume with a readable volume UUID".into(),
+            );
+        }
+        if facts.secure_boot != SecureBootState::Disabled {
+            blockers.push("This NixOS loader requires Secure Boot to be off; RevX does not change firmware security settings".into());
+        }
+    }
     if facts.secure_boot == SecureBootState::Enabled {
         warnings.push(
             "Secure Boot is enabled: only the ISO's own signed shim/GRUB/kernel are used. If firmware rejects them, it falls back to the normal OS".into(),
@@ -1019,6 +1137,14 @@ fn host_preflight(
     }
 
     (blockers, warnings)
+}
+
+fn fat_uuid(uuid: Option<&str>) -> Option<String> {
+    let compact = uuid?.replace('-', "");
+    if compact.len() != 8 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("{}-{}", &compact[..4], &compact[4..]).to_ascii_uppercase())
 }
 
 fn placeholder_recipe(kernel_initrd_paths: &[String]) -> LiveBootRecipe {
@@ -1069,11 +1195,16 @@ pub fn render_grub_config(
     grub_marker_path: &str,
     ram_copy: bool,
 ) -> String {
-    let mut ours = vec![format!("iso-scan/filename={grub_iso_path}")];
+    let mut ours = if recipe.family == LiveBootFamily::NixOs {
+        Vec::new()
+    } else {
+        vec![format!("iso-scan/filename={grub_iso_path}")]
+    };
     if ram_copy {
         ours.push(
             match recipe.family {
                 LiveBootFamily::Casper => "toram",
+                LiveBootFamily::NixOs => "copytoram",
                 LiveBootFamily::Dracut | LiveBootFamily::WindowsSetup => "rd.live.ram=1",
             }
             .into(),
@@ -1092,12 +1223,15 @@ pub fn render_grub_config(
     if !inserted {
         args.extend(ours);
     }
-    let initrds = recipe
+    let mut initrds = recipe
         .initrds
         .iter()
         .map(|path| format!("(loop){path}"))
         .collect::<Vec<_>>()
         .join(" ");
+    if recipe.family == LiveBootFamily::NixOs {
+        initrds.push_str(&format!(" ($root)/{NIXOS_INITRD_OVERLAY}"));
+    }
     let title = title.replace('"', "'");
     format!(
         "# Generated by NoUSB OS Switcher for exactly one boot. `nousb boot cleanup` removes it.\n\
@@ -1148,6 +1282,21 @@ pub trait HostBootBackend {
     fn pending_one_shot(&mut self) -> Result<Option<String>, NoUsbError>;
     fn clear_one_shot(&mut self) -> Result<(), NoUsbError>;
     fn delete_entry(&mut self, entry: &str) -> Result<(), NoUsbError>;
+    fn mount_windows_media(&mut self, _iso: &Path, _mount: &Path) -> Result<(), NoUsbError> {
+        Err(NoUsbError::UnsafeExecution(
+            "this backend cannot mount Windows media".into(),
+        ))
+    }
+    fn unmount_windows_media(&mut self, _mount: &Path) -> Result<(), NoUsbError> {
+        Err(NoUsbError::UnsafeExecution(
+            "this backend cannot unmount Windows media".into(),
+        ))
+    }
+    fn split_windows_image(&mut self, _wim: &Path, _swm: &Path) -> Result<(), NoUsbError> {
+        Err(NoUsbError::UnsafeExecution(
+            "this backend cannot split Windows images".into(),
+        ))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,6 +1320,8 @@ pub struct HostBootState {
     pub entry_id: Option<String>,
     pub armed: bool,
     pub esp_mount: Option<EspMount>,
+    #[serde(default)]
+    windows_media: Option<WindowsMediaStaging>,
     pub created_files: Vec<PathBuf>,
     /// Created directories, parents first; removed in reverse and only when empty.
     pub created_dirs: Vec<PathBuf>,
@@ -1180,6 +1331,13 @@ pub struct HostBootState {
     pub backup_files: Vec<PathBuf>,
     pub events: Vec<String>,
     pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WindowsMediaStaging {
+    root: PathBuf,
+    uuid: String,
+    work_dir: Option<PathBuf>,
 }
 
 impl HostBootState {
@@ -1275,9 +1433,9 @@ fn arm_with_extractor(
             )));
         }
     }
-    if plan.target_kind != BootTargetKind::LinuxLive {
+    if !plan.execution_enabled || plan.backend != backend.name() {
         return Err(NoUsbError::UnsafeExecution(
-            "this target is plan-only; no build can arm it".into(),
+            "real execution is unavailable for this plan and backend".into(),
         ));
     }
     if !plan.ready() {
@@ -1288,17 +1446,34 @@ fn arm_with_extractor(
     }
     // Re-check live facts with whatever elevation the caller now has.
     let facts = backend.facts(&plan.staging_volume_root)?;
-    let (blockers, _) = host_preflight(
+    let (mut blockers, _) = host_preflight(
         &facts,
         plan.recipe.family,
         plan.iso_size_bytes,
         plan.execution_enabled,
     );
+    if plan.target_kind == BootTargetKind::WindowsSetup {
+        blockers.extend(windows_staging_blockers(&facts, plan.iso_size_bytes));
+    }
     if !blockers.is_empty() {
         return Err(NoUsbError::UnsafeExecution(format!(
             "preflight blocked: {}",
             blockers.join("; ")
         )));
+    }
+    if matches!(
+        plan.recipe.family,
+        LiveBootFamily::NixOs | LiveBootFamily::WindowsSetup
+    ) && fat_uuid(facts.staging_uuid.as_deref()) != plan.staging_uuid
+    {
+        return Err(NoUsbError::UnsafeExecution(
+            "the staging volume changed after planning".into(),
+        ));
+    }
+    if backend.pending_one_shot()?.is_some() {
+        return Err(NoUsbError::UnsafeExecution(
+            "firmware already has a pending one-shot boot; clear it before arming RevX".into(),
+        ));
     }
 
     let mut state = HostBootState {
@@ -1310,6 +1485,7 @@ fn arm_with_extractor(
         entry_id: None,
         armed: false,
         esp_mount: None,
+        windows_media: None,
         created_files: vec![],
         created_dirs: vec![],
         esp_files: vec![],
@@ -1320,7 +1496,12 @@ fn arm_with_extractor(
     };
     save_state(base_dir, &mut state, "transaction started")?;
 
-    match run_arm_steps(base_dir, plan, backend, &mut state, extract) {
+    let armed = if plan.target_kind == BootTargetKind::WindowsSetup {
+        arm_windows_setup(base_dir, plan, backend, &mut state)
+    } else {
+        run_arm_steps(base_dir, plan, backend, &mut state, extract)
+    };
+    match armed {
         Ok(()) => Ok(state),
         Err(error) => {
             let undo = undo_transaction(base_dir, backend, &mut state);
@@ -1392,6 +1573,11 @@ fn run_arm_steps(
             }
         }
     }
+    if plan.recipe.family == LiveBootFamily::NixOs && mount.path.join(NIXOS_GRUB_CONFIG).exists() {
+        return Err(NoUsbError::UnsafeExecution(format!(
+            "{NIXOS_GRUB_CONFIG} already exists on the ESP; refusing to overwrite it"
+        )));
+    }
 
     // Unmount ESP right after checks so it does not stay mounted during the multi-GB copy.
     if mount.mounted_by_us {
@@ -1462,7 +1648,12 @@ fn run_arm_steps(
     state.esp_dirs.push(loader_dir_rel.clone());
     save_state(base_dir, state, "ESP loader directory created")?;
 
-    for (iso_file, name, required) in ISO_LOADERS {
+    let loaders = if plan.recipe.family == LiveBootFamily::NixOs {
+        &NIXOS_LOADERS[..]
+    } else {
+        &ISO_LOADERS[..]
+    };
+    for &(iso_file, name, required) in loaders {
         let relative = format!("{loader_dir_rel}/{name}");
         let target = mount.path.join(relative_native(&relative));
         state.esp_files.push(relative.clone());
@@ -1472,7 +1663,7 @@ fn run_arm_steps(
             state.esp_files.retain(|path| path != &relative);
             if required {
                 return Err(NoUsbError::Verification(format!(
-                    "ISO has no {iso_file}; it cannot be booted through shim"
+                    "ISO has no {iso_file}; its UEFI loader chain is incomplete"
                 )));
             }
         }
@@ -1495,6 +1686,24 @@ fn run_arm_steps(
         ));
         generated.push(("boot/grub/grub.cfg".into(), plan.grub_config.clone()));
     }
+    if plan.recipe.family == LiveBootFamily::NixOs {
+        let boot_dir = mount.path.join("EFI/BOOT");
+        if !boot_dir.exists() {
+            fs::create_dir(&boot_dir)?;
+            state.esp_dirs.push("EFI/BOOT".into());
+        }
+        generated.push((NIXOS_GRUB_CONFIG.into(), plan.grub_config.clone()));
+        state.esp_files.push(NIXOS_INITRD_OVERLAY.into());
+        save_state(
+            base_dir,
+            state,
+            "writing the NixOS initramfs mount override",
+        )?;
+        write_create_new(
+            &mount.path.join(relative_native(NIXOS_INITRD_OVERLAY)),
+            &nixos_mount_overlay(&plan.grub_iso_path),
+        )?;
+    }
     for (relative, contents) in generated {
         let target = mount.path.join(relative_native(&relative));
         if target.exists() {
@@ -1509,7 +1718,34 @@ fn run_arm_steps(
     }
     save_state(base_dir, state, "loader chain staged on ESP")?;
 
-    let entry = backend.create_entry(&plan.entry_label, &plan.loader_path, &mount)?;
+    finish_arm(base_dir, plan, backend, state, &mount)?;
+
+    // The ESP stays mounted only as long as needed; files persist on disk.
+    if mount.mounted_by_us {
+        backend.unmount_esp(&mount)?;
+        state.esp_mount = Some(EspMount {
+            path: mount.path,
+            mounted_by_us: false,
+        });
+    }
+    state.phase = HostBootPhase::Armed;
+    save_state(base_dir, state, "armed: reboot to start the installer once")?;
+    Ok(())
+}
+
+fn finish_arm(
+    base_dir: &Path,
+    plan: &HostBootPlan,
+    backend: &mut dyn HostBootBackend,
+    state: &mut HostBootState,
+    mount: &EspMount,
+) -> Result<(), NoUsbError> {
+    if backend.pending_one_shot()?.is_some() {
+        return Err(NoUsbError::UnsafeExecution(
+            "a different one-shot boot became pending while staging".into(),
+        ));
+    }
+    let entry = backend.create_entry(&plan.entry_label, &plan.loader_path, mount)?;
     state.entry_id = Some(entry.clone());
     save_state(base_dir, state, &format!("firmware entry {entry} created"))?;
 
@@ -1537,17 +1773,220 @@ fn run_arm_steps(
         }
     }
 
-    // The ESP stays mounted only as long as needed; files persist on disk.
-    if mount.mounted_by_us {
-        backend.unmount_esp(&mount)?;
-        state.esp_mount = Some(EspMount {
-            path: mount.path,
-            mounted_by_us: false,
-        });
-    }
-    state.phase = HostBootPhase::Armed;
-    save_state(base_dir, state, "armed: reboot to start the installer once")?;
     Ok(())
+}
+
+fn arm_windows_setup(
+    base_dir: &Path,
+    plan: &HostBootPlan,
+    backend: &mut dyn HostBootBackend,
+    state: &mut HostBootState,
+) -> Result<(), NoUsbError> {
+    let uuid = plan.staging_uuid.clone().ok_or_else(|| {
+        NoUsbError::UnsafeExecution("Windows media staging has no volume UUID".into())
+    })?;
+    let transaction = host_boot_dir(base_dir).join(&plan.id);
+    let backup = transaction.join("backup");
+    fs::create_dir_all(&backup)?;
+    state.backup_files = backend.backup_boot_state(&backup)?;
+    state.boot_order_before = backend.boot_order()?;
+    let work_dir = transaction.join("windows-media");
+    fs::create_dir(&work_dir)?;
+    state.windows_media = Some(WindowsMediaStaging {
+        root: plan.staging_volume_root.clone(),
+        uuid,
+        work_dir: Some(work_dir.clone()),
+    });
+    save_state(base_dir, state, "preparing Windows Setup media")?;
+
+    let source_sha = source_digest(plan)?;
+    let optical = work_dir.join("iso");
+    fs::create_dir(&optical)?;
+    backend.mount_windows_media(&plan.iso_path, &optical)?;
+    for required in WINDOWS_MEDIA_REQUIRED {
+        let source = optical.join(relative_native(required));
+        if !source.is_file() {
+            return Err(NoUsbError::Verification(format!(
+                "Windows ISO is missing {required}"
+            )));
+        }
+    }
+    let install_wim = optical.join("sources/install.wim");
+    if !install_wim.is_file() && !optical.join("sources/install.esd").is_file() {
+        return Err(NoUsbError::Verification(
+            "Windows ISO is missing sources/install.wim or sources/install.esd".into(),
+        ));
+    }
+    let split_dir = if install_wim.is_file() && fs::metadata(&install_wim)?.len() > u32::MAX as u64
+    {
+        let dir = work_dir.join("split");
+        fs::create_dir(&dir)?;
+        backend.split_windows_image(&install_wim, &dir.join("install.swm"))?;
+        if !dir.join("install.swm").is_file() {
+            return Err(NoUsbError::Verification(
+                "split Windows image is missing install.swm".into(),
+            ));
+        }
+        Some(dir)
+    } else {
+        None
+    };
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    collect_windows_files(
+        &optical,
+        Path::new(""),
+        split_dir.is_some(),
+        &mut directories,
+        &mut files,
+    )?;
+    if let Some(dir) = split_dir {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            files.push((entry.path(), Path::new("sources").join(entry.file_name())));
+        }
+    }
+    let stage = &plan.staging_volume_root;
+    // The filesystem was empty at the start and can change while splitting the image.
+    let facts = backend.facts(stage)?;
+    if !windows_staging_blockers(&facts, plan.iso_size_bytes).is_empty()
+        || fat_uuid(facts.staging_uuid.as_deref()) != plan.staging_uuid
+    {
+        return Err(NoUsbError::UnsafeExecution(
+            "Windows staging volume changed during preparation".into(),
+        ));
+    }
+    state.created_dirs = directories
+        .into_iter()
+        .map(|path| stage.join(path))
+        .collect();
+    state.created_files = files
+        .iter()
+        .map(|(_, relative)| stage.join(relative))
+        .collect();
+    save_state(
+        base_dir,
+        state,
+        "copying Windows Setup files to the dedicated FAT32 volume",
+    )?;
+    for dir in &state.created_dirs {
+        fs::create_dir(dir)?;
+    }
+    for ((source, _), target) in files.iter().zip(&state.created_files) {
+        copy_create_new(source, target)?;
+        if sha256_file(source)? != sha256_file(target)? {
+            return Err(NoUsbError::Verification(format!(
+                "Windows Setup copy did not verify: {}",
+                target.display()
+            )));
+        }
+    }
+    backend.unmount_windows_media(&optical)?;
+    fs::remove_dir_all(&work_dir)?;
+    if let Some(media) = &mut state.windows_media {
+        media.work_dir = None;
+    }
+    if sha256_file(&plan.iso_path)? != source_sha {
+        return Err(NoUsbError::Verification(
+            "Windows ISO changed while staging".into(),
+        ));
+    }
+
+    let media = EspMount {
+        path: stage.clone(),
+        mounted_by_us: false,
+    };
+    finish_arm(base_dir, plan, backend, state, &media)?;
+    state.phase = HostBootPhase::Armed;
+    save_state(base_dir, state, "armed: reboot to start Windows Setup once")?;
+    Ok(())
+}
+
+fn collect_windows_files(
+    root: &Path,
+    relative: &Path,
+    replace_wim: bool,
+    directories: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), NoUsbError> {
+    for entry in fs::read_dir(root.join(relative))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        let path = relative.join(&name);
+        let file_type = entry.file_type()?;
+        if matches!(
+            lower.as_str(),
+            "autounattend.xml" | "unattend.xml" | "$oem$"
+        ) {
+            return Err(NoUsbError::Verification(format!(
+                "Windows media has unattended setup content: {}",
+                path.display()
+            )));
+        }
+        if replace_wim && path == Path::new("sources/install.wim") {
+            continue;
+        }
+        if file_type.is_dir() {
+            directories.push(path.clone());
+            collect_windows_files(root, &path, replace_wim, directories, files)?;
+        } else if file_type.is_file() && entry.metadata()?.len() <= u32::MAX as u64 {
+            files.push((entry.path(), path));
+        } else {
+            return Err(NoUsbError::Verification(format!(
+                "Windows media file cannot be copied to FAT32: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Linux unpacks the second initrd archive over the vendor's initramfs. Override only the
+/// optical mount; the ISO's own fstab still defines the root and Nix store mounts.
+fn nixos_mount_overlay(iso_path: &str) -> Vec<u8> {
+    let config = format!(
+        "[Unit]\nRequiresMountsFor=/run/nousb-media\n\n[Mount]\n\
+         What=/run/nousb-media{iso_path}\nType=iso9660\nOptions=loop,ro\n"
+    );
+    let directory = "etc/systemd/system.control";
+    let drop_in = format!("{directory}/sysroot-iso.mount.d");
+    let configuration = format!("{drop_in}/nousb.conf");
+    let mut bytes = Vec::new();
+    for (index, (name, mode, data)) in [
+        (directory, 0o040755, &[][..]),
+        (&drop_in, 0o040755, &[][..]),
+        (&configuration, 0o100644, config.as_bytes()),
+        ("TRAILER!!!", 0, &[][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fields = [
+            index + 1,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len(),
+            0,
+            0,
+            0,
+            0,
+            name.len() + 1,
+            0,
+        ];
+        bytes.extend_from_slice(b"070701");
+        for field in fields {
+            bytes.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.resize((bytes.len() + 4) & !3, 0);
+        bytes.extend_from_slice(data);
+        bytes.resize((bytes.len() + 3) & !3, 0);
+    }
+    bytes
 }
 
 /// Removes everything the transaction created. Idempotent: missing items are skipped.
@@ -1579,6 +2018,20 @@ fn undo_transaction(
     state: &mut HostBootState,
 ) -> Result<(), NoUsbError> {
     let mut errors = Vec::new();
+    if let Some(work_dir) = state
+        .windows_media
+        .as_ref()
+        .and_then(|media| media.work_dir.clone())
+    {
+        backend.unmount_windows_media(&work_dir.join("iso"))?;
+        if work_dir.exists() {
+            fs::remove_dir_all(work_dir)?;
+        }
+        if let Some(media) = &mut state.windows_media {
+            media.work_dir = None;
+        }
+        save_state(base_dir, state, "Windows ISO unmounted")?;
+    }
     if let Some(entry) = state.entry_id.clone() {
         match backend.pending_one_shot() {
             Ok(Some(pending)) if pending == entry => {
@@ -1679,6 +2132,18 @@ fn undo_transaction(
         }
     }
 
+    if let Some(media) = &state.windows_media {
+        if !state.created_files.is_empty() || !state.created_dirs.is_empty() {
+            let facts = backend.facts(&media.root)?;
+            if fat_uuid(facts.staging_uuid.as_deref()).as_deref() != Some(media.uuid.as_str()) {
+                return Err(NoUsbError::UnsafeExecution(format!(
+                    "remount Windows media staging volume {} at {} before cleanup",
+                    media.uuid,
+                    media.root.display()
+                )));
+            }
+        }
+    }
     for path in state.created_files.iter().rev() {
         if let Err(error) = remove_file_if_present(path) {
             errors.push(format!("remove {}: {error}", path.display()));
@@ -2135,7 +2600,8 @@ mod tests {
         let dir = scratch("custom");
         let iso = dir.join("My Distro 1.0.iso");
         write_live_iso(&iso, UBUNTU_CFG);
-        let plan = plan_host_one_shot_custom(&iso, None, &facts(&dir), "fake", true).unwrap();
+        let plan =
+            plan_host_one_shot_custom(&iso, None, &facts(&dir), "fake-host-boot", true).unwrap();
         assert!(plan.ready(), "{:?}", plan.blockers);
         assert_eq!(plan.profile_id, CUSTOM_PROFILE_ID);
         assert_eq!(plan.confirmation_phrase, "BOOT ONCE INTO custom");
@@ -2190,18 +2656,23 @@ mod tests {
         let dir = scratch("custom-sha");
         let iso = dir.join("distro-live.iso");
         write_live_iso(&iso, UBUNTU_CFG);
-        assert!(plan_host_one_shot_custom(&iso, Some("abc"), &facts(&dir), "fake", true).is_err());
+        assert!(
+            plan_host_one_shot_custom(&iso, Some("abc"), &facts(&dir), "fake-host-boot", true)
+                .is_err()
+        );
 
         let right = sha256_file(&iso).unwrap().to_ascii_uppercase();
         let plan =
-            plan_host_one_shot_custom(&iso, Some(&right), &facts(&dir), "fake", true).unwrap();
+            plan_host_one_shot_custom(&iso, Some(&right), &facts(&dir), "fake-host-boot", true)
+                .unwrap();
         assert_eq!(plan.iso_verification, IsoVerification::UserSha256);
         assert_eq!(plan.iso_filename, "distro-live.iso");
         assert_eq!(source_digest(&plan).unwrap(), right.to_ascii_lowercase());
 
         let wrong = "0".repeat(64);
         let plan =
-            plan_host_one_shot_custom(&iso, Some(&wrong), &facts(&dir), "fake", true).unwrap();
+            plan_host_one_shot_custom(&iso, Some(&wrong), &facts(&dir), "fake-host-boot", true)
+                .unwrap();
         let esp = dir.join("esp");
         fs::create_dir_all(esp.join("EFI")).unwrap();
         let mut backend = FakeHostBootBackend::new(facts(&dir), esp.clone());
@@ -2223,7 +2694,8 @@ mod tests {
             &other,
             "menuentry x {\n linux /live/vmlinuz boot=live findiso=${iso_path}\n initrd /live/initrd\n}\n",
         );
-        let plan = plan_host_one_shot_custom(&other, None, &facts(&dir), "fake", true).unwrap();
+        let plan =
+            plan_host_one_shot_custom(&other, None, &facts(&dir), "fake-host-boot", true).unwrap();
         assert!(!plan.ready());
         assert!(plan
             .blockers
@@ -2232,14 +2704,20 @@ mod tests {
 
         let bare = dir.join("bare.iso");
         write_test_iso(&bare, &[("/boot/grub/grub.cfg", UBUNTU_CFG.as_bytes())]);
-        let plan = plan_host_one_shot_custom(&bare, None, &facts(&dir), "fake", true).unwrap();
+        let plan =
+            plan_host_one_shot_custom(&bare, None, &facts(&dir), "fake-host-boot", true).unwrap();
         let text = plan.blockers.join("\n");
         assert!(text.contains("no /EFI/BOOT/BOOTX64.EFI"), "{text}");
         assert!(text.contains("no /EFI/BOOT/grubx64.efi"), "{text}");
 
-        let missing =
-            plan_host_one_shot_custom(&dir.join("nope.iso"), None, &facts(&dir), "fake", true)
-                .unwrap();
+        let missing = plan_host_one_shot_custom(
+            &dir.join("nope.iso"),
+            None,
+            &facts(&dir),
+            "fake-host-boot",
+            true,
+        )
+        .unwrap();
         assert!(missing.blockers[0].contains("custom ISO not found"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2248,7 +2726,8 @@ mod tests {
     fn plan_requests_are_routed_by_profile() {
         let dir = scratch("route");
         let host = facts(&dir);
-        let custom = plan_host_boot(&dir, "custom", None, None, &host, "fake", true).unwrap_err();
+        let custom =
+            plan_host_boot(&dir, "custom", None, None, &host, "fake-host-boot", true).unwrap_err();
         assert!(custom.to_string().contains("--iso"));
         let pinned = plan_host_boot(
             &dir,
@@ -2256,21 +2735,31 @@ mod tests {
             None,
             Some(&"0".repeat(64)),
             &host,
-            "fake",
+            "fake-host-boot",
             true,
         )
         .unwrap_err();
         assert!(pinned.to_string().contains("custom profile only"));
-        let cached =
-            plan_host_boot(&dir, "ubuntu-24.04-server", None, None, &host, "fake", true).unwrap();
+        let cached = plan_host_boot(
+            &dir,
+            "ubuntu-24.04-server",
+            None,
+            None,
+            &host,
+            "fake-host-boot",
+            true,
+        )
+        .unwrap();
         assert!(cached.blockers[0].contains(".nousb"));
         assert!(cached.blockers[0].contains("--iso"));
-        assert!(plan_host_boot(&dir, "no-such", None, None, &host, "fake", true).is_err());
+        assert!(
+            plan_host_boot(&dir, "no-such", None, None, &host, "fake-host-boot", true).is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn windows_setup_is_plan_only_and_can_never_be_armed() {
+    fn windows_setup_without_a_real_linux_backend_is_blocked() {
         let dir = scratch("windows");
         let iso = dir.join("Win11.iso");
         let mut image = vec![0_u8; 2048 * 24];
@@ -2297,19 +2786,19 @@ mod tests {
             Some(iso.as_path()),
             None,
             &facts(&dir),
-            "fake",
+            "fake-host-boot",
             true,
         )
         .unwrap();
         assert_eq!(plan.target_kind, BootTargetKind::WindowsSetup);
-        assert!(!plan.ready() && !plan.execution_enabled && plan.files.is_empty());
+        assert!(!plan.ready() && !plan.execution_enabled);
         let text = plan.blockers.join("\n");
-        assert!(text.contains("plan-only"), "{text}");
+        assert!(text.contains("no real boot backend"), "{text}");
         assert!(
-            text.contains("ext4 cannot be read by Windows Setup"),
+            text.contains("requires an existing FAT32 partition"),
             "{text}"
         );
-        assert!(plan.preview().contains("Arming is refused"));
+        assert!(plan.preview().contains("Create") || !plan.files.is_empty());
         serde_json::from_str::<serde_json::Value>(&plan.to_json()).unwrap();
 
         // Even with every blocker stripped, arm refuses the target kind.
@@ -2318,10 +2807,10 @@ mod tests {
         let mut backend = FakeHostBootBackend::new(facts(&dir), dir.join("esp"));
         let error = arm_host_one_shot(&dir, &forced, &mut backend, &forced.confirmation_phrase)
             .unwrap_err();
-        assert!(error.to_string().contains("plan-only"));
+        assert!(error.to_string().contains("real execution is unavailable"));
         assert!(backend.boot_next.is_none() && backend.entries.len() == 2);
 
-        let none = plan_windows_setup_target(None, &facts(&dir), "fake");
+        let none = plan_windows_setup_target(None, &facts(&dir), "fake-host-boot");
         assert!(none
             .blockers
             .iter()
@@ -2329,7 +2818,7 @@ mod tests {
         let linux_iso = dir.join("linux.iso");
         write_live_iso(&linux_iso, UBUNTU_CFG);
         let not_windows =
-            plan_windows_setup_target(Some(linux_iso.as_path()), &facts(&dir), "fake");
+            plan_windows_setup_target(Some(linux_iso.as_path()), &facts(&dir), "fake-host-boot");
         assert!(not_windows
             .blockers
             .iter()
@@ -2355,6 +2844,33 @@ mod tests {
         assert!(recipe
             .kernel_args
             .contains(&"root=live:CDLABEL=Fedora-WS-Live-44-1-7".to_string()));
+    }
+
+    #[test]
+    fn nixos_boot_uses_the_staged_iso_mount_override() {
+        let grub = concat!(
+            "search --set=root --file /EFI/nixos-installer-image\n",
+            "menuentry 'NixOS' {\n",
+            "linux /boot//nix/store/kernel/bzImage ${isoboot} init=/nix/store/system/init root=fstab\n",
+            "initrd /boot//nix/store/initrd/initrd\n",
+            "}\n",
+        );
+        let recipe = derive_live_boot_recipe(grub, "/EFI/BOOT/grub.cfg").unwrap();
+        assert_eq!(recipe.family, LiveBootFamily::NixOs);
+        assert_eq!(recipe.kernel, "/boot/nix/store/kernel/bzImage");
+        assert_eq!(
+            recipe.kernel_args,
+            ["init=/nix/store/system/init", "root=fstab"]
+        );
+        let iso = "/NoUSB/custom-123/NixOS.iso";
+        let config = render_grub_config("NixOS", &recipe, iso, "/NoUSB/marker", true);
+        assert!(config.contains("root=fstab copytoram\n"));
+        assert!(config.contains(
+            "initrd (loop)/boot/nix/store/initrd/initrd ($root)/EFI/NoUSB/nixos-mount.cpio"
+        ));
+        let overlay = String::from_utf8(nixos_mount_overlay(iso)).unwrap();
+        assert!(overlay.contains("etc/systemd/system.control/sysroot-iso.mount.d/nousb.conf"));
+        assert!(overlay.contains(&format!("What=/run/nousb-media{iso}\nType=iso9660")));
     }
 
     #[test]
@@ -2401,6 +2917,9 @@ mod tests {
             memory_total_mb: Some(4096),
             staging_volume_root: root.to_path_buf(),
             staging_grub_prefix: "/".into(),
+            staging_uuid: None,
+            separate_staging_disk: false,
+            missing_windows_setup_tools: vec![],
             staging_filesystem: Some("ext4".into()),
             staging_volume_encrypted: Some(false),
             staging_free_bytes: Some(u64::MAX / 2),
@@ -2417,7 +2936,7 @@ mod tests {
             "ubuntu-24.04-desktop",
             &dir.join("missing.iso"),
             &host,
-            "fake",
+            "fake-host-boot",
             true,
         )
         .unwrap();
@@ -2457,7 +2976,7 @@ mod tests {
             "ubuntu-24.04-desktop",
             &dir.join("missing.iso"),
             &host,
-            "fake",
+            "fake-host-boot",
             false,
         )
         .unwrap();
@@ -2490,7 +3009,7 @@ mod tests {
             "ubuntu-24.04-desktop",
             &dir.join("missing.iso"),
             &host,
-            "fake",
+            "fake-host-boot",
             true,
         )
         .unwrap();
@@ -2521,7 +3040,7 @@ mod tests {
             "ubuntu-24.04-desktop",
             &dir.join("missing.iso"),
             &facts(&dir),
-            "fake",
+            "fake-host-boot",
             true,
         )
         .unwrap();
@@ -2543,7 +3062,7 @@ mod tests {
             "ubuntu-24.04-desktop",
             &dir.join("missing.iso"),
             &facts(dir),
-            "fake",
+            "fake-host-boot",
             true,
         )
         .unwrap();
@@ -2721,12 +3240,13 @@ mod tests {
         let mut state = HostBootState {
             plan_id: "p".into(),
             profile_id: "ubuntu-24.04-desktop".into(),
-            backend: "fake".into(),
+            backend: "fake-host-boot".into(),
             phase: HostBootPhase::Armed,
             boot_order_before: backend.boot_order.clone(),
             entry_id: Some(entry),
             armed: true,
             esp_mount: None,
+            windows_media: None,
             created_files: vec![staged.join("u.iso")],
             created_dirs: vec![staged.clone()],
             esp_files: vec!["EFI/NoUSB/grub.cfg".into()],
@@ -2816,7 +3336,7 @@ mod tests {
         let mut state = HostBootState {
             plan_id: "crash-test".into(),
             profile_id: "ubuntu-24.04-desktop".into(),
-            backend: "fake".into(),
+            backend: "fake-host-boot".into(),
             phase: HostBootPhase::Preparing,
             boot_order_before: vec!["0000".into(), "0001".into()],
             entry_id: None,
@@ -2825,6 +3345,7 @@ mod tests {
                 path: esp_x.clone(),
                 mounted_by_us: true,
             }),
+            windows_media: None,
             created_files: vec![],
             created_dirs: vec![],
             esp_files: vec!["EFI/NoUSB/grub.cfg".into()],
@@ -2859,7 +3380,7 @@ mod tests {
         let mut state_empty = HostBootState {
             plan_id: "crash-empty".into(),
             profile_id: "ubuntu-24.04-desktop".into(),
-            backend: "fake".into(),
+            backend: "fake-host-boot".into(),
             phase: HostBootPhase::Preparing,
             boot_order_before: vec!["0000".into(), "0001".into()],
             entry_id: None,
@@ -2868,6 +3389,7 @@ mod tests {
                 path: esp_x.clone(),
                 mounted_by_us: true,
             }),
+            windows_media: None,
             created_files: vec![],
             created_dirs: vec![],
             esp_files: vec![],

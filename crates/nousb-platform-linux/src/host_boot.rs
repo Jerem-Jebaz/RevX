@@ -178,6 +178,16 @@ pub fn linux_host_boot_facts(
         .run_checked("df", &["-PB1", "--", &root])
         .ok()
         .and_then(|text| parse_df_available_bytes(&text));
+    let separate_staging_disk = row.fstype == "vfat" && is_separate_staging_disk(runner, &device);
+    let missing_windows_setup_tools = if row.fstype == "vfat" {
+        ["mount", "umount", "wimlib-imagex"]
+            .into_iter()
+            .filter(|program| runner.run(program, &["--version"]).is_err())
+            .map(String::from)
+            .collect()
+    } else {
+        vec![]
+    };
     Ok(HostBootFacts {
         os_name: "linux".into(),
         elevated,
@@ -187,10 +197,45 @@ pub fn linux_host_boot_facts(
         staging_volume_root: staging_root.to_path_buf(),
         staging_grub_prefix: grub_prefix(&row),
         staging_filesystem: Some(row.fstype.clone()),
+        staging_uuid: runner
+            .run_checked("lsblk", &["-ndo", "UUID", &device])
+            .ok()
+            .map(|uuid| uuid.trim().to_string())
+            .filter(|uuid| !uuid.is_empty()),
         staging_volume_encrypted: encrypted,
         staging_free_bytes: free,
+        separate_staging_disk,
+        missing_windows_setup_tools,
         missing_tools,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn is_separate_staging_disk(runner: &mut dyn CommandRunner, device: &str) -> bool {
+    fn disks(runner: &mut dyn CommandRunner, device: &str) -> Option<Vec<String>> {
+        let output = runner
+            .run_checked("lsblk", &["-snlpo", "NAME,TYPE", device])
+            .ok()?;
+        let disks: Vec<_> = output
+            .lines()
+            .filter_map(|line| {
+                let (name, kind) = line.trim().split_once(char::is_whitespace)?;
+                (kind.trim() == "disk").then(|| name.to_string())
+            })
+            .collect();
+        (!disks.is_empty()).then_some(disks)
+    }
+    let Some(staging) = disks(runner, device) else {
+        return false;
+    };
+    if staging.len() != 1 || staging.iter().any(|disk| disk == device) {
+        return false;
+    }
+    let Ok(root_device) = runner.run_checked("findmnt", &["-no", "SOURCE", "--target", "/"]) else {
+        return false;
+    };
+    let root_device = root_device.trim().split('[').next().unwrap_or_default();
+    disks(runner, root_device).is_some_and(|root| !root.contains(&staging[0]))
 }
 
 pub fn default_linux_staging_root() -> PathBuf {
@@ -315,20 +360,22 @@ mod backend {
         ) -> Result<String, NoUsbError> {
             let before = self.listing()?;
             let (disk, partition) = self.esp_disk_partition(mount)?;
-            self.runner.run_checked(
-                "efibootmgr",
-                &[
-                    "--create-only",
-                    "--disk",
-                    &disk,
-                    "--part",
-                    &partition,
-                    "--label",
-                    label,
-                    "--loader",
-                    loader,
-                ],
-            )?;
+            let mut arguments = vec![
+                "--create-only",
+                "--disk",
+                &disk,
+                "--part",
+                &partition,
+                "--label",
+                label,
+                "--loader",
+                loader,
+            ];
+            if loader.eq_ignore_ascii_case(r"\efi\boot\bootx64.efi") {
+                // This loader is on a dedicated disk that firmware may not have connected yet.
+                arguments.push("--full-dev-path");
+            }
+            self.runner.run_checked("efibootmgr", &arguments)?;
             let after = self.listing()?;
             let created: Vec<String> = after
                 .entries
@@ -368,6 +415,52 @@ mod backend {
             }
             self.runner
                 .run_checked("efibootmgr", &["--bootnum", entry, "--delete-bootnum"])?;
+            Ok(())
+        }
+
+        fn mount_windows_media(&mut self, iso: &Path, target: &Path) -> Result<(), NoUsbError> {
+            self.runner.run_checked(
+                "mount",
+                &[
+                    "-t",
+                    "udf",
+                    "-o",
+                    "loop,ro,nodev,nosuid,noexec",
+                    "--",
+                    &iso.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ],
+            )?;
+            Ok(())
+        }
+
+        fn unmount_windows_media(&mut self, target: &Path) -> Result<(), NoUsbError> {
+            let target = target.to_string_lossy();
+            let result = self
+                .runner
+                .run("findmnt", &["-no", "FSTYPE", "--mountpoint", &target])?;
+            if !result.success && result.stderr.trim().is_empty() {
+                return Ok(());
+            }
+            if !result.success || result.stdout.trim() != "udf" {
+                return Err(NoUsbError::Io(format!(
+                    "cannot verify the Windows ISO mount at {target}"
+                )));
+            }
+            self.runner.run_checked("umount", &["--", &target])?;
+            Ok(())
+        }
+
+        fn split_windows_image(&mut self, wim: &Path, swm: &Path) -> Result<(), NoUsbError> {
+            self.runner.run_checked(
+                "wimlib-imagex",
+                &[
+                    "split",
+                    &wim.to_string_lossy(),
+                    &swm.to_string_lossy(),
+                    "3800",
+                ],
+            )?;
             Ok(())
         }
     }

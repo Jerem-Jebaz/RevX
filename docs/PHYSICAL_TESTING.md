@@ -23,13 +23,14 @@ What it does **not** do: it never partitions, formats, resizes, or decrypts anyt
 | Windows 10/11, UEFI, unencrypted staging volume | Ubuntu 24.04.4 Desktop/Server (casper) | Implemented. **Physical test needed:** casper must mount NTFS from its initramfs to find the ISO |
 | Windows 10/11, UEFI | Fedora 44 (dracut) | Blocked on NTFS (dracut cannot loop-mount from NTFS); use an exFAT/FAT32/ext4 staging volume with `--staging-root` |
 | Linux, UEFI, ext4/btrfs/xfs root without LUKS | Ubuntu 24.04.4, Fedora 44 | Implemented. The full `nousb boot arm` → one boot → return → `cleanup` cycle passes in disposable VMs from Ubuntu, Fedora, and Debian (see below). Needs `efibootmgr` installed; the plan blocks without it |
-| Windows or Linux, UEFI | Your own Linux live ISO (`custom`) | Implemented for casper (Ubuntu family) and dracut (Fedora family) images; anything else is blocked. Not part of the VM matrix |
+| Windows or Linux, UEFI | Your own Linux live ISO (`custom`) | Supports casper (Ubuntu family), dracut (Fedora family), and compatible NixOS media. |
+| Windows 11, UEFI, FAT32 staging, Secure Boot disabled | NixOS 26.11 graphical (`custom`) | Verified on the same disposable VM as the Nobara-to-Windows test. The Windows desktop stages the ISO, writes an initramfs mount override, and selects the ISO's GRUB loader through the one-time firmware entry. |
 | BitLocker- or LUKS-encrypted staging volume | any | Blocked: GRUB cannot read it. Use another unencrypted volume with `--staging-root` |
 | Legacy BIOS / CSM | any | Blocked |
-| any | Windows 11 | Plan-only. `nousb boot plan windows-11 --iso <path>` checks the ISO and the host and lists the blockers; `boot arm` refuses it in every build. Microsoft issues only per-session download links that cannot be pinned, Windows Setup cannot read ext4/btrfs/xfs, and the WinPE staging route is not implemented or VM-proven. From Windows, mount the ISO and run `setup.exe` yourself |
+| Linux, UEFI, empty FAT32 staging partition on a separate disk | Windows 11 | The boot-enabled desktop staged the Windows 11 25H2 ISO and reached Setup through UEFI BootNext in a Nobara VM. Requires an existing staging partition, `efibootmgr`, Linux UDF support, and `wimlib-imagex`. Physical firmware and Secure Boot enforcement still need testing. |
 | macOS | any | Out of scope |
 
-So "any OS to any OS" is **not** true today. The tested direction is Windows or Linux to an official Linux live installer.
+The Boot Once view lists readiness checks for the selected installer and staging volume.
 
 ## Where the ISO comes from
 
@@ -39,7 +40,7 @@ So "any OS to any OS" is **not** true today. The tested direction is Windows or 
 | A copy of a pinned image you already have | `nousb boot plan <profile> --iso <path>` | The same pinned size and SHA-256; any other file is refused |
 | Your own Linux live ISO | `nousb boot plan custom --iso <path> --sha256 <hex from the vendor>` | The SHA-256 you supplied. Without `--sha256` the plan warns that the origin is unverified, and arming only proves that the staged copy equals your file |
 
-`nousb image status <profile>` shows whether the pinned image is present, partly downloaded, or absent. A custom ISO must carry `/EFI/BOOT/BOOTX64.EFI` and `grubx64.efi`, and its GRUB menu must be a casper or dracut live entry; the plan lists a blocker otherwise. With Secure Boot on, firmware accepts only loaders signed for it and falls back to the installed OS if it rejects one.
+`nousb image status <profile>` shows whether the pinned image is present, partly downloaded, or absent. Casper and dracut custom ISOs need `/EFI/BOOT/BOOTX64.EFI` and `grubx64.efi`. Supported NixOS ISOs use their own `BOOTX64.EFI` and require an unencrypted FAT32 staging volume plus an ESP without an existing `EFI/BOOT/grub.cfg`. The NixOS path requires Secure Boot disabled and leaves firmware security settings as configured.
 
 ## Read-only check on a Windows host
 
@@ -105,11 +106,22 @@ cargo build --release -p nousb --features real-linux-boot
 
 `nousb doctor` reports `real boot adapters: compiled in` for these builds.
 
-Open `nousb-desktop` from the boot-enabled archive, or run `pnpm tauri build --features real-boot` in `apps/desktop`. Start the app elevated to arm. In **Boot once**, download an official image or click **Choose ISO**. Selecting the custom Linux target opens the file picker. Review the preflight, type the confirmation shown by the app, click **Arm one-shot boot**, then restart after arming succeeds.
+Open `nousb-desktop` from the boot-enabled archive, or run `pnpm tauri build --features real-boot` in `apps/desktop`. Start the app elevated to arm. In **Boot once**, download an official image or click **Choose ISO**. Selecting Windows 11 or the custom Linux target opens the file picker. Review the preflight and type its confirmation before clicking **Arm one-shot boot**. Once armed, type the restart confirmation and click **Restart into installer**.
 
-The Linux v0.1.1 desktop test mounted the separate staging disk before launching the app with administrator rights. The mount makes the ISO accessible through the selected staging path. Administrator rights let RevX update the EFI System Partition and the one-time firmware selector with `efibootmgr`. The app arms the next boot and reports the result. Restart through the OS when arming succeeds. To keep the current OS, exit the installer, restart, and use **Clean up** in RevX after returning. To replace the OS, select the destination disk in the installer. The VM test confirmed a fresh Nobara 44 desktop boot from the replacement disk with installer media and staging detached.
+On Linux, mount the staging partition before launching the desktop with administrator rights. On Windows, enter the staging volume's drive letter. To keep the current OS, exit the installer, restart, and use **Clean up** in RevX after returning. To replace the OS, select the system disk inside the installer and leave the staging disk intact.
 
 The packaged Windows desktop stores state under `%LOCALAPPDATA%\NoUSB\.nousb`. If a previous build left a transaction in a different folder, set `NOUSB_PROJECT_DIR` to the parent of that `.nousb` directory before starting the app to access it. Use the same project directory for preview, arm, and cleanup. On Linux the desktop defaults to its working directory.
+
+## v0.1.2 desktop switch verification
+
+The boot-enabled desktop was exercised in a disposable x86-64 QEMU/OVMF VM with a 96 GiB system disk, 10 GiB RAM, and a virtual TPM 2.0. Both installer ISOs came from the Ventoy drive and were verified by SHA-256 after transfer into the guest. No virtual DVD was attached during either switch.
+
+| Started in | ISO tested | Staging | Verified result |
+| --- | --- | --- | --- |
+| Nobara 44 | `Win11_25H2_EnglishInternational_x64_v2.iso` | 16 GiB FAT32 partition on a separate virtual disk, mounted in Linux | RevX staged Microsoft's boot files and split the install WIM. UEFI selected RevX's one-time entry. Windows 11 Education N 25H2, build 26200.8037, completed setup and cold-booted with the staging disk disconnected. |
+| Windows 11 25H2 | `nixos-graphical-26.11.1344.c8885d2a398f-x86_64-linux.iso` | 8 GiB FAT32 partition on a separate virtual disk, exposed as `D:` | RevX verified and staged the ISO. The Windows firmware selector started the NixOS graphical installer. NixOS 26.11 installed and cold-booted into GNOME from the ext4 system partition with the staging disk disconnected. |
+
+Both switches used the desktop's file picker, typed arming confirmation, and **Restart into installer**. The VM firmware enumerated the staging disk without making it the default boot target. Elevation and staging-volume preparation were handled before opening RevX. Secure Boot enforcement and physical laptop firmware remain outside this run.
 
 ## Test procedure
 

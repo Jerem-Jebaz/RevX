@@ -135,6 +135,8 @@ export const bridge = {
     call<HostBootState>("host_boot_arm", { profile, confirmation, ...source }),
   hostBootCleanup: (confirmation: string) =>
     call<HostBootState>("host_boot_cleanup", { confirmation }),
+  hostBootRestart: (confirmation: string) =>
+    call<null>("host_boot_restart", { confirmation }),
   inventory: () => call<Inventory>("inventory"),
   catalog: () => call<Profile[]>("catalog"),
   delivery: (profile: string) => call<Record<string, unknown>>("delivery", { profile }),

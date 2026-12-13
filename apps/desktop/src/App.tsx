@@ -251,13 +251,15 @@ function BootOnce() {
   const [busy, setBusy] = useState(false);
   const [sha256, setSha256] = useState("");
   const [phrase, setPhrase] = useState("");
+  const [restartConfirmation, setRestartConfirmation] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const custom = profile === CUSTOM_PROFILE;
   const windows = profile === WINDOWS_PROFILE;
   const iso = isos[profile] || "";
   const root = useDebounced(stagingRoot.trim());
-  const digest = useDebounced(custom ? sha256.trim() : "");
-  const source: BootSource = { stagingRoot: root || undefined, iso: iso || undefined, sha256: custom ? digest || undefined : undefined };
+  const localIso = custom || windows;
+  const digest = useDebounced(localIso ? sha256.trim() : "");
+  const source: BootSource = { stagingRoot: root || undefined, iso: iso || undefined, sha256: localIso ? digest || undefined : undefined };
   const plan = useBridge<HostBootPlan>(() => bridge.hostBootPlan(profile, source), [profile, root, iso, custom, digest]);
   async function pickIso(target: string) {
     setPicking(true);
@@ -266,7 +268,7 @@ function BootOnce() {
       const path = await bridge.pickIso();
       if (path !== null) {
         setIsos((previous) => ({ ...previous, [target]: path }));
-        if (target === CUSTOM_PROFILE && path !== isos[target]) setSha256("");
+        if (path !== isos[target]) setSha256("");
         setPhrase("");
       }
     } catch (reason) {
@@ -283,6 +285,7 @@ function BootOnce() {
       .then((state) => {
         setMessage(`${done} (${state.phase})`);
         setPhrase("");
+        setRestartConfirmation("");
       })
       .catch((reason: unknown) => setMessage(String(reason)))
       .finally(() => {
@@ -291,10 +294,11 @@ function BootOnce() {
         setBusy(false);
       });
   };
-  const sourceSettled = root === stagingRoot.trim() && (!custom || digest === sha256.trim());
+  const sourceSettled = root === stagingRoot.trim() && (!localIso || digest === sha256.trim());
   const data = sourceSettled && !plan.loading ? plan.data : null;
   const pending = status.data && ["preparing", "armed", "failed"].includes(status.data.phase);
-  const armable = data?.target_kind === "linux_live";
+  const armable = data?.execution_enabled;
+  const restartPhrase = status.data?.phase === "armed" && `RESTART INTO ${status.data.profile_id}`;
   return (
     <section>
       <SectionHead
@@ -307,8 +311,9 @@ function BootOnce() {
       <ProfilePicker value={profile} disabled={picking || busy} onChange={(target) => {
         setProfile(target);
         setPhrase("");
+        setSha256("");
         setMessage(null);
-        if (isLive() && target === CUSTOM_PROFILE && !isos[target]) void pickIso(target);
+        if (isLive() && (target === CUSTOM_PROFILE || target === "windows-11") && !isos[target]) void pickIso(target);
       }} extra={[CUSTOM_PROFILE]} />
       {!custom && !windows && <ImagePanel key={profile} profile={profile} onChanged={plan.refresh} />}
       <p>
@@ -319,12 +324,12 @@ function BootOnce() {
         {iso && (
           <button className="copy" disabled={picking || busy} onClick={() => {
             setIsos((previous) => ({ ...previous, [profile]: "" }));
-            if (custom) setSha256("");
+            setSha256("");
             setPhrase("");
           }}>Clear selection</button>
         )}
       </p>
-      {custom && (
+      {localIso && (
         <p>
           <label>
             Expected SHA-256 from the vendor (recommended){" "}
@@ -377,8 +382,7 @@ function BootOnce() {
             <>
               <h3>Files created (all removed by cleanup)</h3>
               <ul>{data.files.map((file) => <li key={file.location + file.relative_path}>[{file.location}] {file.relative_path}</li>)}</ul>
-              <h3>Generated GRUB configuration</h3>
-              <pre>{data.grub_config}</pre>
+              {data.grub_config && <><h3>Generated GRUB configuration</h3><pre>{data.grub_config}</pre></>}
             </>
           )}
           <h3>If anything goes wrong</h3>
@@ -395,10 +399,28 @@ function BootOnce() {
         </p>
       )}
       {pending ? (
-        <button className="copy" disabled={!isLive() || busy || status.loading || phrase !== CLEANUP_PHRASE}
-          onClick={() => run(bridge.hostBootCleanup(phrase), "Cleanup finished")}>
-          Clean up
-        </button>
+        <>
+          <button className="copy" disabled={!isLive() || busy || status.loading || phrase !== CLEANUP_PHRASE}
+            onClick={() => run(bridge.hostBootCleanup(phrase), "Cleanup finished")}>
+            Clean up
+          </button>
+          {restartPhrase && (
+            <p>
+              <label>Type <code>{restartPhrase}</code> to restart the computer{" "}
+                <input value={restartConfirmation} disabled={busy}
+                  onChange={(event) => setRestartConfirmation(event.target.value)} />
+              </label>{" "}
+              <button className="copy" disabled={!isLive() || busy || status.loading || restartConfirmation !== restartPhrase}
+                onClick={() => {
+                  setBusy(true);
+                  bridge.hostBootRestart(restartConfirmation).catch((reason: unknown) => setMessage(String(reason)))
+                    .finally(() => setBusy(false));
+                }}>
+                Restart into installer
+              </button>
+            </p>
+          )}
+        </>
       ) : armable && data ? (
         <button className="copy"
           disabled={!isLive() || busy || picking || status.loading || !!status.error || !data.execution_enabled || data.blockers.length > 0 || phrase !== data.confirmation_phrase}

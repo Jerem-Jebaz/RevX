@@ -429,6 +429,40 @@ async fn host_boot_cleanup(confirmation: String) -> CommandResult {
     .await
 }
 
+#[tauri::command]
+async fn host_boot_restart(confirmation: String) -> CommandResult {
+    blocking(move || {
+        let mut backend = real_backend()?;
+        let state = nousb_core::load_host_boot_state(&project_dir()?)
+            .map_err(error_text)?
+            .filter(|state| state.armed && state.phase == nousb_core::HostBootPhase::Armed)
+            .ok_or("RevX has no armed installer")?;
+        let expected = format!("RESTART INTO {}", state.profile_id);
+        if confirmation != expected {
+            return Err(format!("typed confirmation must be exactly \"{expected}\""));
+        }
+        let pending = backend.pending_one_shot().map_err(error_text)?;
+        if state.backend != backend.name() || pending.is_none() || pending != state.entry_id {
+            return Err(
+                "The firmware no longer has RevX's installer selected for the next boot.".into(),
+            );
+        }
+        let (program, arguments): (&str, &[&str]) = if cfg!(target_os = "windows") {
+            ("shutdown.exe", &["/r", "/t", "0"])
+        } else {
+            ("systemctl", &["reboot"])
+        };
+        nousb_core::CommandRunner::run_checked(
+            &mut nousb_core::SystemCommandRunner,
+            program,
+            arguments,
+        )
+        .map_err(error_text)?;
+        Ok("null".into())
+    })
+    .await
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -449,6 +483,7 @@ fn main() {
             host_boot_status,
             host_boot_arm,
             host_boot_cleanup,
+            host_boot_restart,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| {
