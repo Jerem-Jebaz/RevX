@@ -40,7 +40,24 @@ $launcher = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/jebarson-c
 & ([scriptblock]::Create($launcher))
 ```
 
-For a live switch test, change the final line to `bash -c "$launcher" -- --boot-enabled` on Linux or add `-BootEnabled` after the script block expression on Windows. The boot-enabled desktop requests administrator rights. In **Boot once**, select the target and ISO, review the preflight, and follow the typed confirmation prompts. Follow the physical testing guide for staging-volume and firmware requirements. [Physical testing guide](docs/PHYSICAL_TESTING.md)
+### Help test RevX on a real PC
+
+Have a backed-up x86-64 UEFI PC running Linux or Windows? Run the command for your current OS to open the latest boot-enabled RevX release. In **Boot once**, select your target OS and ISO, review the preflight, and follow the typed confirmations. [Physical testing guide](https://github.com/jebarson-caleb/RevX/blob/main/docs/PHYSICAL_TESTING.md)
+
+**Linux (Bash)**
+
+```bash
+launcher=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.sh) &&
+  bash -c "$launcher" -- --boot-enabled
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.ps1' -ErrorAction Stop))) -BootEnabled
+```
+
+Share your PC model, current OS, target OS, and what happened, even if it worked. Use GitHub Issues for launcher problems. [Physical test report](https://github.com/jebarson-caleb/RevX/issues/new?template=physical_test_report.yml) · [GitHub Issues](https://github.com/jebarson-caleb/RevX/issues)
 
 After rebooting back into the original OS, use the same boot-enabled command to open RevX and use **Clean up**. The Linux launcher keeps RevX state in `${XDG_DATA_HOME:-$HOME/.local/share}/NoUSB`. Windows uses `%LOCALAPPDATA%\NoUSB`. Set `NOUSB_PROJECT_DIR` to resume state from an existing RevX workspace.
 
