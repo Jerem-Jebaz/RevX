@@ -49,9 +49,13 @@ jobs:
 
   curl-launch-linux:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Run the portable launcher in both editions
+        env:
+          REVX_GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash -s -- --doctor < scripts/launch.sh | jq -e '.real_boot_adapters == "disabled"'
           bash -s -- --doctor --boot-enabled < scripts/launch.sh | jq -e '.real_boot_adapters == "compiled-in"'
@@ -59,10 +63,14 @@ jobs:
 
   curl-launch-windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Run the portable launcher in both editions
         shell: powershell
+        env:
+          REVX_GITHUB_TOKEN: ${{ github.token }}
         run: |
           $launcher = [scriptblock]::Create((Get-Content -Raw scripts/launch.ps1))
           $safe = & $launcher -Doctor | ConvertFrom-Json
