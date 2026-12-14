@@ -36,8 +36,8 @@ launcher=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.github
 **Windows PowerShell**
 
 ```powershell
-$launcher = curl.exe -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.ps1
-if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create(($launcher -join "`n"))) }
+$launcher = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.ps1' -ErrorAction Stop
+& ([scriptblock]::Create($launcher))
 ```
 
 For a live switch test, change the final line to `bash -c "$launcher" -- --boot-enabled` on Linux or add `-BootEnabled` after the script block expression on Windows. The boot-enabled desktop requests administrator rights. In **Boot once**, select the target and ISO, review the preflight, and follow the typed confirmation prompts. Follow the physical testing guide for staging-volume and firmware requirements. [Physical testing guide](docs/PHYSICAL_TESTING.md)
