@@ -22,6 +22,28 @@ NoUSB downloads a pinned official installer image, verifies its exact size, SHA-
 
 The v0.1.2 desktop app completed **Nobara 44 → Windows 11 25H2 → NixOS 26.11** in a disposable UEFI VM. Use the boot-enabled archive for the OS you are currently running. Open **Boot once**, select the target and ISO, and review the preflight before arming. Use **Restart into installer** after the app confirms the one-time entry. The official installer handles disk selection, partitioning, and installation. [Hardware requirements and VM verification](docs/PHYSICAL_TESTING.md#v012-desktop-switch-verification)
 
+## Launch RevX without installing it
+
+Run the command for the OS you are currently using. The launcher fetches the most recently published GitHub release, including prereleases, verifies the archive's SHA-256, opens RevX, and removes the temporary files when you close the app. Both commands are for x86-64 PCs. Linux needs `jq`, WebKitGTK 4.1, and a graphical session. Windows needs WebView2.
+
+**Linux terminal**
+
+```bash
+launcher=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.sh) &&
+  bash -c "$launcher"
+```
+
+**Windows PowerShell**
+
+```powershell
+$launcher = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.ps1' -ErrorAction Stop
+& ([scriptblock]::Create($launcher))
+```
+
+For a live switch test, change the final line to `bash -c "$launcher" -- --boot-enabled` on Linux or add `-BootEnabled` after the script block expression on Windows. The boot-enabled desktop requests administrator rights. In **Boot once**, select the target and ISO, review the preflight, and follow the typed confirmation prompts. Follow the physical testing guide for staging-volume and firmware requirements. [Physical testing guide](docs/PHYSICAL_TESTING.md)
+
+After rebooting back into the original OS, use the same boot-enabled command to open RevX and use **Clean up**. The Linux launcher keeps RevX state in `${XDG_DATA_HOME:-$HOME/.local/share}/NoUSB`. Windows uses `%LOCALAPPDATA%\NoUSB`. Set `NOUSB_PROJECT_DIR` to resume state from an existing RevX workspace.
+
 ## Physical testing, short version
 
 ```sh
