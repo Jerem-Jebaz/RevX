@@ -14,7 +14,11 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
 
 $repo = 'jebarson-caleb/RevX'
 $curlOptions = @('-q', '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https')
-$releases = curl.exe @curlOptions "https://api.github.com/repos/$repo/releases?per_page=100"
+$metadataHeaders = @()
+if ($env:REVX_GITHUB_TOKEN) {
+    $metadataHeaders = @('--header', "Authorization: Bearer $env:REVX_GITHUB_TOKEN")
+}
+$releases = curl.exe @curlOptions @metadataHeaders "https://api.github.com/repos/$repo/releases?per_page=100"
 if ($LASTEXITCODE -ne 0) {
     throw "Could not fetch release metadata from GitHub (curl exit code $LASTEXITCODE)."
 }

@@ -21,7 +21,11 @@ done
 command -v jq >/dev/null || fail 'Install jq to read the GitHub release metadata.'
 repo=jebarson-caleb/RevX
 curl_https=(curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https')
-releases=$("${curl_https[@]}" "https://api.github.com/repos/$repo/releases?per_page=100") ||
+metadata_headers=()
+if [[ -n ${REVX_GITHUB_TOKEN:-} ]]; then
+    metadata_headers=(--header "Authorization: Bearer $REVX_GITHUB_TOKEN")
+fi
+releases=$("${curl_https[@]}" "${metadata_headers[@]}" "https://api.github.com/repos/$repo/releases?per_page=100") ||
     fail 'Could not fetch release metadata from GitHub.'
 latest=$(jq -ce 'map(select(.draft == false and .published_at != null)) | max_by(.published_at)' <<< "$releases") ||
     fail 'No published RevX release was found.'
