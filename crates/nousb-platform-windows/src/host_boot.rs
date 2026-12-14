@@ -22,6 +22,9 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
         staging_volume_root: staging_root.to_path_buf(),
         staging_grub_prefix: "/".into(),
         staging_filesystem: None,
+        staging_uuid: None,
+        separate_staging_disk: false,
+        missing_windows_setup_tools: vec![],
         staging_volume_encrypted: None,
         staging_free_bytes: None,
         missing_tools: vec![],
@@ -54,6 +57,7 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
             }
             "free_bytes" => facts.staging_free_bytes = value.parse().ok(),
             "format" if !value.is_empty() => facts.staging_filesystem = Some(value.into()),
+            "volume_serial" if !value.is_empty() => facts.staging_uuid = Some(value.into()),
             // Get-BitLockerVolume VolumeStatus is an enum name, independent of display language.
             "bitlocker_volume_status" if !value.is_empty() => {
                 facts.staging_volume_encrypted = Some(value != "FullyDecrypted")
@@ -85,7 +89,7 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
 /// Firmware type from `kernel32!GetFirmwareType` (1 = BIOS, 2 = UEFI); independent of the
 /// registry and of PowerShell.
 #[cfg(target_os = "windows")]
-fn native_firmware_mode() -> FirmwareMode {
+pub(super) fn native_firmware_mode() -> FirmwareMode {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetFirmwareType(firmware_type: *mut u32) -> i32;
@@ -124,6 +128,7 @@ $drive = [System.IO.DriveInfo]::new($root)
 Write-Output "free_bytes=$($drive.AvailableFreeSpace)"
 Write-Output "format=$($drive.DriveFormat)"
 $letter = $root.Substring(0, 2)
+Write-Output "volume_serial=$((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$letter'").VolumeSerialNumber)"
 $volume = Get-BitLockerVolume -MountPoint $letter
 if ($volume) { Write-Output "bitlocker_volume_status=$($volume.VolumeStatus)" }
 else { manage-bde -status $letter | ForEach-Object { Write-Output "manage_bde=$_" } }
@@ -134,18 +139,16 @@ Write-Output "shell_bitlocker=$((New-Object -ComObject Shell.Application).NameSp
 #[cfg(target_os = "windows")]
 pub fn windows_host_boot_facts(staging_root: &Path) -> Result<HostBootFacts, NoUsbError> {
     let root = validate_staging_root(staging_root)?;
-    let output = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            FACTS_SCRIPT,
-        ])
+    let output = super::powershell_probe(FACTS_SCRIPT)
         .env("NOUSB_STAGING_ROOT", &root)
-        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| NoUsbError::Io(format!("cannot query host facts: {error}")))?;
+    if !output.status.success() {
+        return Err(NoUsbError::Io(format!(
+            "cannot query Windows host facts: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
     let mut facts =
         parse_windows_host_facts(&String::from_utf8_lossy(&output.stdout), Path::new(&root));
     if facts.firmware == FirmwareMode::Unknown {

@@ -4,7 +4,16 @@ Use `START_HERE.md` first, then this file as the detailed project queue when sta
 
 ## Current Usable Version
 
-The repository now contains a safe, non-destructive scaffold for NoUSB OS Switcher.
+The standard build supports inspection, planning, and rehearsal. The v0.1.1 Linux boot-enabled build completed a real Ubuntu 26.04.1 → Nobara 44 switch in a disposable x86-64 UEFI VM. The packaged desktop armed the boot with typed confirmation, the Nobara installer replaced the virtual Ubuntu disk, and Nobara started from that disk with the staging disk detached.
+
+### Real-boot desktop follow-ups
+
+- [ ] Guide users through selecting and mounting a separate unencrypted staging disk when they intend to replace the OS. The VM needed a manual mount because the desktop accepts a mount point and does not mount volumes itself. An installer may keep its source disk busy even when the boot plan requested a RAM copy.
+- [ ] Add a Linux desktop elevation flow and dependency checks with actionable messages for WebKitGTK and `efibootmgr`. The VM used terminal commands to launch the GUI with administrator rights because firmware and EFI System Partition changes require those rights.
+- [x] Add a typed **Restart into installer** action after arming. The desktop checks the recorded firmware selection before it restarts.
+- [ ] Prompt for cleanup when the user returns to the original OS after a one-shot boot.
+- [x] Boot Windows 11 Setup from the Nobara desktop app in the disposable UEFI VM. RevX extracts the Windows ISO to an existing empty FAT32 partition on a separate disk, splits oversized WIM files, and uses Microsoft's media BCD. The VM required a full UEFI device path for its second disk.
+- [x] Verify the Windows desktop app can stage the NixOS 26.11 graphical Ventoy ISO and boot its installer in the same VM. The verified path uses a separate FAT32 staging partition and Secure Boot disabled.
 
 Working pieces:
 
@@ -46,7 +55,7 @@ Working pieces:
 - Diagnostic bundle export under `.nousb/diagnostics` with secret-like log redaction.
 - SQLite-backed operation journal with plain-log fallback.
 - Recovery pack generator.
-- Tauri/React desktop source scaffold.
+- Tauri/React desktop with a native ISO picker and typed real-boot controls in boot-enabled builds.
 - Standalone dashboard preview at `apps/desktop/preview.html` covering catalog, planner, fake scenarios, reports, diagnostics, and copyable CLI commands.
 - Dashboard data export via `nousb dashboard export` plus portable preview fixture at `apps/desktop/preview-data.json`.
 - Typed no-USB delivery assessment for host-staged RAM boot, GRUB loopback, Windows Setup/WinPE, UEFI HTTP Boot, and Dell BIOSConnect comparison.
@@ -115,11 +124,11 @@ Current feature flags to preserve:
 
 Done in this round: the host one-shot boot executor (`nousb boot plan | arm | status | cleanup`) behind `real-windows-boot` / `real-linux-boot`, with fake-backend transaction tests, scripted `bcdedit`/`efibootmgr` tests, the desktop "Boot once" view, and open-source release files. See `docs/PHYSICAL_TESTING.md`.
 
-Also done: `boot plan custom` for a user-supplied casper/dracut Linux live ISO (optional `--sha256`), a plan-only `boot plan windows-11`, `image status`, download and local-ISO controls in the desktop "Boot once" view, and a read-only check on a physical Windows 11 host that found and fixed a false "UEFI not detected" (see `docs/PHYSICAL_TESTING.md`).
+Also done: `boot plan custom` for a user-supplied Linux live ISO (optional `--sha256`), `boot plan windows-11` for staging Windows Setup from Linux, `image status`, download and local-ISO controls in the desktop "Boot once" view, and a read-only check on a physical Windows 11 host that found and fixed a false "UEFI not detected" (see `docs/PHYSICAL_TESTING.md`).
 
 - Run the physical test matrix in `docs/PHYSICAL_TESTING.md`: Windows NTFS to Ubuntu (casper reading NTFS), Linux ext4 to Ubuntu and Fedora, Secure Boot on and off. Record each run with the "Physical test report" issue template. The Windows backend (`bcdedit` bootsequence) has still never armed on real firmware or in a VM.
 - Rehearse the Windows host path in a disposable Windows VM (OVMF) the way `scripts/vm/linux_host_boot_rehearsal.py` does for Linux.
-- Build the WinPE route for Windows as a target (UDF extraction, generated BCD, RAM-disk `boot.wim`, a Setup-readable staging volume) and prove it in a VM. `boot plan windows-11` stays plan-only until then.
+- Test Windows Setup staging on physical UEFI systems and verify fallback and cleanup after a one-shot boot or an interrupted stage.
 - Add live-boot families beyond casper and dracut for `boot plan custom` (Debian live-boot needs `findiso=` and a GRUB whose prefix is not the host's `\EFI\debian`; archiso needs `img_dev`/`img_loop`).
 - Add `@types/react` and a `tsconfig.json` so the desktop UI is type-checked in CI (Vite only transpiles today).
 

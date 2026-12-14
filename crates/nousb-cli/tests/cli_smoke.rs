@@ -829,7 +829,7 @@ fn custom_boot_plan_needs_an_iso_and_reports_a_missing_one_as_a_blocker() {
 }
 
 #[test]
-fn windows_target_is_plan_only_and_arming_it_is_refused() {
+fn windows_target_without_iso_cannot_be_armed() {
     let dir = boot_scratch("windows");
     let plan = nousb()
         .current_dir(&dir)
@@ -840,8 +840,7 @@ fn windows_target_is_plan_only_and_arming_it_is_refused() {
     let stdout = String::from_utf8(plan.stdout).expect("utf8 stdout");
     assert!(stdout.contains("\"target_kind\":\"windows_setup\""));
     assert!(stdout.contains("\"execution_enabled\":false"));
-    assert!(stdout.contains("plan-only"));
-    assert!(stdout.contains("\"files\":[]"));
+    assert!(stdout.contains("no Windows ISO given"));
 
     let arm = nousb()
         .current_dir(&dir)

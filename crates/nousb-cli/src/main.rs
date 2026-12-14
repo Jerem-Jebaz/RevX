@@ -1746,7 +1746,7 @@ fn print_help() {
     println!("  nousb image status <profile>");
     println!("  nousb boot plan <profile> [--iso <path>] [--staging-root <volume-root>]");
     println!("  nousb boot plan custom --iso <linux-live.iso> [--sha256 <hex>]  (your own ISO)");
-    println!("  nousb boot plan windows-11 [--iso <windows.iso>]  (plan-only, never armed)");
+    println!("  nousb boot plan windows-11 --iso <windows.iso> --staging-root <empty-fat32> [--sha256 <hex>]");
     println!(
         "  nousb boot arm <profile> \"BOOT ONCE INTO <profile>\"  (real-boot build, elevated)"
     );

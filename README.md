@@ -4,7 +4,7 @@ Boot an official OS installer once, without a USB stick, and always fall back to
 
 NoUSB downloads a pinned official installer image, verifies its exact size, SHA-256, and vendor signature, and plans every change before making it. On a Windows or Linux UEFI PC it can then select that installer for **exactly one boot**, using the firmware's own one-shot mechanism (UEFI `BootNext` / Windows `bcdedit bootsequence`). Your default boot entry and boot order are never changed, so the next reboot returns to your current OS.
 
-> **Status: pre-release, physical testing.** Default and release builds are non-destructive: they inspect, verify, plan, and simulate, but cannot change boot settings. Real one-shot boot needs an explicit `real-windows-boot` / `real-linux-boot` build, an elevated shell, and a typed confirmation phrase. Read [docs/PHYSICAL_TESTING.md](docs/PHYSICAL_TESTING.md) before trying it, and keep a backup.
+> **Status: pre-release, physical testing.** Default builds and standard release archives support inspection, verification, planning, and simulation. Use a release archive labeled `boot-enabled` or explicitly build the real boot backend to arm a one-time installer boot. Elevation, a passing preflight, and a typed confirmation phrase are required. See [Physical Testing](docs/PHYSICAL_TESTING.md).
 
 ## What works today
 
@@ -13,14 +13,14 @@ NoUSB downloads a pinned official installer image, verifies its exact size, SHA-
 | Inspect firmware, Secure Boot, encryption, ESP, boot entries (read-only) | yes | yes |
 | Download and verify Ubuntu 24.04.4 and Fedora 44 (size, SHA-256, OpenPGP) | yes | yes |
 | `nousb boot plan`: exact files, firmware entry, GRUB config, blockers | yes | yes |
-| Use an ISO you already have (`--iso`), or your own casper/dracut Linux live ISO (`boot plan custom`) | plan only | yes |
-| Windows 11 as the target (`boot plan windows-11`) | plan only, never armed | plan only, never armed |
+| Use an ISO you already have (`--iso`), including compatible casper, dracut, and NixOS live ISOs | plan only | yes |
+| Windows 11 as the target (`boot plan windows-11`) | plan only | from Linux with a separate empty FAT32 staging partition |
 | `nousb boot arm`: one-shot boot into the live installer | refused | Windows/Linux UEFI, typed phrase |
 | `nousb boot cleanup`: remove the entry and every staged file | refused | yes |
 | Guided TUI (`nousb tui`) and desktop app (Tauri) | yes | desktop needs `real-boot` |
 | Disposable-VM evidence (QEMU/OVMF one-shot, fallback, power-loss matrix) | yes | yes |
 
-Supported directions are Windows or Linux (UEFI) to a Linux live installer: the pinned Ubuntu and Fedora images, or any casper (Ubuntu family) or dracut (Fedora family) live ISO you supply with `nousb boot plan custom --iso <path> --sha256 <hex>`. Windows 11 as a target is plan-only: `nousb boot plan windows-11 --iso <path>` checks your ISO and this PC and lists what is missing, but nothing can be armed for it. Legacy BIOS, encrypted staging volumes, and macOS are not supported; [docs/PHYSICAL_TESTING.md](docs/PHYSICAL_TESTING.md) explains why. NoUSB never partitions, formats, or installs anything itself. Any installation happens in the official installer, by your choice.
+The v0.1.2 desktop app completed **Nobara 44 → Windows 11 25H2 → NixOS 26.11** in a disposable UEFI VM. Use the boot-enabled archive for the OS you are currently running. Open **Boot once**, select the target and ISO, and review the preflight before arming. Use **Restart into installer** after the app confirms the one-time entry. The official installer handles disk selection, partitioning, and installation. [Hardware requirements and VM verification](docs/PHYSICAL_TESTING.md#v012-desktop-switch-verification)
 
 ## Physical testing, short version
 
@@ -87,7 +87,7 @@ Open `apps/desktop/preview.html` in a browser for a dependency-free dashboard pr
 
 ## Safety Status
 
-Default and release builds are a planning and audit tool. Real boot changes exist only in opt-in builds with these features:
+Real boot changes use these opt-in build features, also used by the `boot-enabled` release archives:
 
 - `real-windows-boot`
 - `real-linux-boot`
@@ -134,7 +134,7 @@ nousb vm qemu plan-current-os-one-shot
 nousb vm qemu rehearse-current-os-one-shot "RUN DISPOSABLE CURRENT OS UEFI ONE-SHOT MATRIX" [scenario]
 nousb boot plan <profile> [--iso <path>] [--staging-root <volume-root>]
 nousb boot plan custom --iso <linux-live.iso> [--sha256 <hex>]
-nousb boot plan windows-11 [--iso <windows.iso>]
+nousb boot plan windows-11 --iso <windows.iso> --staging-root <empty-fat32> [--sha256 <hex>]
 nousb boot arm <profile> "BOOT ONCE INTO <profile>"
 nousb boot status
 nousb boot cleanup "CLEAN UP NOUSB BOOT"

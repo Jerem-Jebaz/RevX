@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-14
+
+### Added
+
+- Windows 11 Setup staging from Linux. RevX reads a user-supplied UDF ISO, verifies copies on an existing FAT32 partition on a separate disk, splits oversize Windows images, and arms Microsoft's boot loader once using its media BCD.
+- Support for compatible NixOS live ISOs through the custom ISO picker. RevX uses the ISO's GRUB loader and supplies a staging-volume mount to its systemd initramfs.
+- **Restart into installer** in the desktop app. A typed confirmation and firmware readback are required.
+
+### Verified
+
+- Completed Nobara 44 → Windows 11 Education N 25H2 → NixOS 26.11 GNOME in one QEMU/OVMF VM using the desktop app on both source systems. Each installed OS cold-booted with the staging disk disconnected. See [Physical Testing](docs/PHYSICAL_TESTING.md#v012-desktop-switch-verification).
+- Standard builds continue to block firmware changes. The Windows 11 target requires Linux, an empty separate FAT32 staging partition, and `wimlib-imagex`. The tested NixOS path requires FAT32 staging and Secure Boot disabled. Physical laptop compatibility needs separate testing.
+
+## [0.1.1] - 2026-12-13
+
 ### Added
 
 - Host one-shot boot of a verified official Linux live installer (`nousb boot plan | arm | status | cleanup`). Arming exists only in builds with `real-windows-boot` or `real-linux-boot` and requires the typed phrase `BOOT ONCE INTO <profile>`. Windows uses `bcdedit` `{fwbootmgr} bootsequence`; Linux uses `efibootmgr --create-only` plus `--bootnext`. The persistent boot order is never changed, and any failed step rolls back every completed step.
@@ -15,6 +30,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `nousb boot plan custom --iso <path> [--sha256 <hex>]`: one-shot boot of a Linux live ISO you supply. The recipe comes from the ISO's own GRUB configuration (casper and dracut only), missing loaders are blockers, and arming enforces the supplied SHA-256.
 - `nousb boot plan windows-11 [--iso <path>]`: a plan-only assessment for Windows Setup as the target. It checks the ISO and the host, creates nothing, and `boot arm` refuses it in every build.
 - `nousb image status <profile>`, and download, local-ISO, and custom-ISO controls in the desktop "Boot once" view.
+- Native ISO picker in the desktop app. Selecting the custom Linux target opens it automatically.
+- Verified a real Ubuntu 26.04.1 → Nobara 44 switch with the packaged Linux desktop in a disposable x86-64 UEFI VM. The installer replaced the virtual Ubuntu disk and Nobara cold-booted with the staging disk detached.
 
 ### Fixed
 
@@ -23,6 +40,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `boot plan` reported `Ready: yes` on Linux hosts without `efibootmgr`, and arming then failed and rolled back. The plan now lists the missing tool as a blocker.
 - The plan's copy step printed the staging path without a separator (`/bootNoUSB/...`) when the staging root had no trailing slash.
 - `pnpm tauri build` failed because `@tauri-apps/api` (2.11) did not match the `tauri` crate (2.12). The npm package is now pinned to 2.12.3.
+- Suppressed Windows console windows for PowerShell and boot tools invoked by the desktop. The change still needs verification in a live Windows desktop session.
+- Refresh the boot plan and transaction status after arming or cleanup.
 
 ### Changed
 
