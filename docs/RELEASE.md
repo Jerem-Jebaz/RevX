@@ -22,6 +22,8 @@ A tag is cut only when all of these pass on the tagged commit:
 
 The portable desktop requires WebView2 on Windows or WebKitGTK 4.1 on Linux. The archives target x86-64 PCs. See [Physical Testing](PHYSICAL_TESTING.md) for host and installer requirements.
 
+The curl launchers in `scripts/launch.sh` and `scripts/launch.ps1` discover the most recently published release, including prereleases, through GitHub's API. Keep the existing archive and executable names in future releases. The launchers verify the selected archive against GitHub's SHA-256 digest before extracting it. CI runs the packaged CLI's read-only `doctor` command through both launchers and checks the reported edition.
+
 ## Signing (requires maintainer credentials; not yet automated)
 
 | Artifact | Mechanism | Key custody |
