@@ -7,8 +7,17 @@ $ErrorActionPreference = 'Stop'
 if ($args.Count -ne 0) {
     throw 'Unknown option. Use -BootEnabled or -Doctor.'
 }
-if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
-    [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+$osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$isX64Windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
+    [Environment]::Is64BitOperatingSystem -and (
+        $osArch -eq 'X64' -or (
+            $null -eq $osArch -and (
+                $env:PROCESSOR_ARCHITEW6432 -eq 'AMD64' -or
+                (-not $env:PROCESSOR_ARCHITEW6432 -and $env:PROCESSOR_ARCHITECTURE -eq 'AMD64')
+            )
+        )
+    )
+if (-not $isX64Windows) {
     throw 'This launcher requires x64 Windows.'
 }
 
