@@ -466,10 +466,19 @@ async fn host_boot_restart(confirmation: String) -> CommandResult {
 
 fn main() {
     #[cfg(target_os = "linux")]
-    let inhibitor = nousb_platform_linux::inhibit_sleep();
+    let _inhibitor = {
+        let (shutdown, app_lifetime) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || match nousb_platform_linux::inhibit_sleep() {
+            Ok(_lease) => {
+                let _ = app_lifetime.recv();
+            }
+            Err(error) => eprintln!("RevX could not keep the system awake: {error}"),
+        });
+        shutdown
+    };
     #[cfg(target_os = "windows")]
     let inhibitor = nousb_platform_windows::inhibit_sleep();
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     if let Err(error) = &inhibitor {
         eprintln!("RevX could not keep the system awake: {error}");
     }

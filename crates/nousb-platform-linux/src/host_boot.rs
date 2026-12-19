@@ -251,18 +251,23 @@ fn mount_backing_disks(
         vec![source]
     };
 
+    if devices.is_empty() {
+        return None;
+    }
     let mut disks = std::collections::BTreeSet::new();
     for device in devices {
         let output = runner
             .run_checked("lsblk", &["-snlpo", "NAME,TYPE", &device])
             .ok()?;
         let mut parents = std::collections::BTreeSet::new();
+        let mut optical = false;
         for line in output.lines() {
             let (name, kind) = line.trim().split_once(char::is_whitespace)?;
             match kind.trim() {
                 "disk" => {
                     parents.insert(name.to_string());
                 }
+                "rom" if matches!(mount.fstype.as_str(), "iso9660" | "udf") => optical = true,
                 "loop" => {
                     let backing = runner
                         .run_checked(
@@ -297,12 +302,12 @@ fn mount_backing_disks(
                 _ => {}
             }
         }
-        if parents.is_empty() {
+        if parents.is_empty() && !optical {
             return None;
         }
         disks.extend(parents);
     }
-    (!disks.is_empty()).then_some(disks)
+    Some(disks)
 }
 
 #[cfg(target_os = "linux")]
@@ -342,13 +347,11 @@ fn is_separate_staging_disk(
     }
     let mut checked = std::collections::BTreeSet::new();
     mounts.into_iter().all(|mount| {
-        let optical = matches!(mount.fstype.as_str(), "iso9660" | "udf")
-            && source_device(&mount).starts_with("/dev/sr");
         let remote = matches!(
             mount.fstype.as_str(),
             "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs"
         );
-        if mount.target == staging.target || (mount.target != "/" && optical) || remote {
+        if mount.target == staging.target || remote {
             return true;
         }
         if !checked.insert((source_device(&mount), mount.fstype.clone())) {
@@ -605,6 +608,7 @@ mod tests {
                     "lsblk -snlpo NAME,TYPE /dev/vda2" => "/dev/vda2 part\n/dev/vda disk",
                     "lsblk -snlpo NAME,TYPE /dev/vdb1" => "/dev/vdb1 part\n/dev/vdb disk",
                     "lsblk -snlpo NAME,TYPE /dev/vdb2" => "/dev/vdb2 part\n/dev/vdb disk",
+                    "lsblk -snlpo NAME,TYPE /dev/cdrom" => "/dev/sr0 rom",
                     "lsblk -snlpo NAME,TYPE /dev/loop0" => "/dev/loop0 loop",
                     "lsblk -snlpo NAME,TYPE /dev/loop1p1" => "/dev/loop1p1 part\n/dev/loop1 loop",
                     "losetup --list --noheadings --output BACK-FILE -- /dev/loop0" => {
@@ -631,7 +635,7 @@ mod tests {
             "/ /dev/vda2 ext4\n/boot/efi /dev/vda1 vfat\n/stage /dev/vdb2 ext4"
         ));
         assert!(separate(
-            "/ /dev/vda2 ext4\n/home nas:/home nfs4\n/snap/foo /dev/loop0 squashfs\n/cdrom /dev/sr0 iso9660"
+            "/ /dev/vda2 ext4\n/home nas:/home nfs4\n/snap/foo /dev/loop0 squashfs\n/cdrom /dev/cdrom iso9660"
         ));
         assert!(separate("/ /dev/vda2 ext4\n/image /dev/loop0 ext4"));
         assert!(!separate("/ /dev/vda2 ext4\n/image /dev/loop1p1 ext4"));

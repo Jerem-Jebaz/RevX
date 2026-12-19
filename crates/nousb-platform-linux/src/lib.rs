@@ -241,6 +241,7 @@ pub fn real_boot_changes_enabled() -> bool {
 }
 
 /// Holds a logind sleep and idle inhibitor while the returned pipe is open.
+/// Call off the UI thread because logind may require authorization.
 /// Closing the pipe lets `cat` exit, including if the parent process is terminated.
 #[cfg(target_os = "linux")]
 pub fn inhibit_sleep() -> std::io::Result<std::process::ChildStdin> {
@@ -264,8 +265,6 @@ fn wait_for_inhibitor(
 ) -> std::io::Result<std::process::ChildStdin> {
     use std::io::{self, Read};
     use std::process::Stdio;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     let mut child = command
         .stdin(Stdio::piped())
@@ -279,22 +278,16 @@ fn wait_for_inhibitor(
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing inhibitor output pipe"))?;
-    let (sender, receiver) = mpsc::sync_channel(0);
+    let mut marker = [0];
+    let ready = output.read_exact(&mut marker).is_ok() && marker[0] == b'R';
     std::thread::spawn(move || {
-        let mut marker = [0];
-        let ready = output.read_exact(&mut marker).is_ok() && marker == [b'R'];
-        if sender.send(ready).is_err() {
-            let _ = child.kill();
-        }
         let _ = child.wait();
     });
 
-    match receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(true) => Ok(lease),
-        Ok(false) => Err(io::Error::other("logind did not grant the sleep inhibitor")),
-        Err(error) => Err(io::Error::other(format!(
-            "no response from the sleep inhibitor: {error}"
-        ))),
+    if ready {
+        Ok(lease)
+    } else {
+        Err(io::Error::other("logind did not grant the sleep inhibitor"))
     }
 }
 
