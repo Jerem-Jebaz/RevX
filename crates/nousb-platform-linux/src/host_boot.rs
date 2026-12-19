@@ -342,12 +342,13 @@ fn is_separate_staging_disk(
     }
     let mut checked = std::collections::BTreeSet::new();
     mounts.into_iter().all(|mount| {
-        let media = matches!(mount.fstype.as_str(), "iso9660" | "udf" | "squashfs");
+        let optical = matches!(mount.fstype.as_str(), "iso9660" | "udf")
+            && source_device(&mount).starts_with("/dev/sr");
         let remote = matches!(
             mount.fstype.as_str(),
             "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs"
         );
-        if mount.target == staging.target || (mount.target != "/" && media) || remote {
+        if mount.target == staging.target || (mount.target != "/" && optical) || remote {
             return true;
         }
         if !checked.insert((source_device(&mount), mount.fstype.clone())) {
@@ -630,10 +631,11 @@ mod tests {
             "/ /dev/vda2 ext4\n/boot/efi /dev/vda1 vfat\n/stage /dev/vdb2 ext4"
         ));
         assert!(separate(
-            "/ /dev/vda2 ext4\n/home nas:/home nfs4\n/snap/foo /dev/loop0 squashfs"
+            "/ /dev/vda2 ext4\n/home nas:/home nfs4\n/snap/foo /dev/loop0 squashfs\n/cdrom /dev/sr0 iso9660"
         ));
         assert!(separate("/ /dev/vda2 ext4\n/image /dev/loop0 ext4"));
         assert!(!separate("/ /dev/vda2 ext4\n/image /dev/loop1p1 ext4"));
+        assert!(!separate("/ /dev/vda2 ext4\n/usr /dev/loop1p1 squashfs"));
         assert!(!separate("/ /dev/vda2 ext4\n/nix /dev/vdb1 ext4"));
         assert!(!separate("/ /dev/vda2 ext4\n/boot/efi /dev/vdb1 vfat"));
         assert!(!separate("/ /dev/vda2[/root] btrfs"));

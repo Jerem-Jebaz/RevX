@@ -244,30 +244,77 @@ pub fn real_boot_changes_enabled() -> bool {
 /// Closing the pipe lets `cat` exit, including if the parent process is terminated.
 #[cfg(target_os = "linux")]
 pub fn inhibit_sleep() -> std::io::Result<std::process::ChildStdin> {
-    use std::io;
-    use std::process::{Command, Stdio};
+    let mut command = std::process::Command::new("systemd-inhibit");
+    command.args([
+        "--what=sleep:idle",
+        "--who=RevX",
+        "--why=Installer downloads and staging may be active",
+        "--mode=block",
+        "sh",
+        "-c",
+        // systemd-inhibit starts the command only after logind grants the lock.
+        "printf R; exec cat",
+    ]);
+    wait_for_inhibitor(command)
+}
 
-    let mut child = Command::new("systemd-inhibit")
-        .args([
-            "--what=sleep:idle",
-            "--who=RevX",
-            "--why=Installer downloads and staging may be active",
-            "--mode=block",
-            "cat",
-        ])
+#[cfg(target_os = "linux")]
+fn wait_for_inhibitor(
+    mut command: std::process::Command,
+) -> std::io::Result<std::process::ChildStdin> {
+    use std::io::{self, Read};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let mut child = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()?;
-    let lease = child.stdin.take();
+    let lease = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing inhibitor input pipe"))?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing inhibitor output pipe"))?;
+    let (sender, receiver) = mpsc::sync_channel(0);
     std::thread::spawn(move || {
+        let mut marker = [0];
+        let ready = output.read_exact(&mut marker).is_ok() && marker == [b'R'];
+        if sender.send(ready).is_err() {
+            let _ = child.kill();
+        }
         let _ = child.wait();
     });
-    lease.ok_or_else(|| io::Error::other("could not open the logind inhibitor pipe"))
+
+    match receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(true) => Ok(lease),
+        Ok(false) => Err(io::Error::other("logind did not grant the sleep inhibitor")),
+        Err(error) => Err(io::Error::other(format!(
+            "no response from the sleep inhibitor: {error}"
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_inhibitor_requires_the_childs_confirmation() {
+        use std::process::Command;
+
+        let mut denied = Command::new("sh");
+        denied.args(["-c", "exit 1"]);
+        assert!(wait_for_inhibitor(denied).is_err());
+
+        let mut granted = Command::new("sh");
+        granted.args(["-c", "printf R; exec cat"]);
+        assert!(wait_for_inhibitor(granted).is_ok());
+    }
 
     #[test]
     fn finds_the_esp_mount_and_ignores_non_fat_boot() {
