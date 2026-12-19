@@ -31,6 +31,8 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
     };
     let mut manage_bde = String::new();
     let mut shell_bitlocker = None;
+    let mut staging_disk = None;
+    let mut windows_disks = None;
     for line in stdout.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -57,6 +59,13 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
             }
             "free_bytes" => facts.staging_free_bytes = value.parse().ok(),
             "format" if !value.is_empty() => facts.staging_filesystem = Some(value.into()),
+            "staging_disk" => staging_disk = value.parse::<u32>().ok(),
+            "windows_disks" => {
+                windows_disks = value
+                    .split(',')
+                    .map(|disk| disk.parse::<u32>().ok())
+                    .collect::<Option<Vec<_>>>();
+            }
             "volume_serial" if !value.is_empty() => facts.staging_uuid = Some(value.into()),
             // Get-BitLockerVolume VolumeStatus is an enum name, independent of display language.
             "bitlocker_volume_status" if !value.is_empty() => {
@@ -70,6 +79,9 @@ pub fn parse_windows_host_facts(stdout: &str, staging_root: &Path) -> HostBootFa
             _ => {}
         }
     }
+    facts.separate_staging_disk = staging_disk
+        .zip(windows_disks)
+        .is_some_and(|(disk, protected)| !protected.contains(&disk));
     if facts.staging_volume_encrypted.is_none() {
         facts.staging_volume_encrypted = parse_manage_bde_encrypted(&manage_bde);
     }
@@ -128,6 +140,25 @@ $drive = [System.IO.DriveInfo]::new($root)
 Write-Output "free_bytes=$($drive.AvailableFreeSpace)"
 Write-Output "format=$($drive.DriveFormat)"
 $letter = $root.Substring(0, 2)
+# Disk numbers are comparable within this single snapshot. Missing inventory never proves separation.
+try {
+    $partitions = @(Get-Partition -ErrorAction Stop)
+    $staging = @($partitions | Where-Object { $_.DriveLetter -eq $letter[0] })
+    $os = @($partitions | Where-Object { $_.DriveLetter -eq $env:SystemDrive[0] })
+    $boot = @($partitions | Where-Object { $_.IsBoot })
+    $system = @($partitions | Where-Object { $_.IsSystem })
+    if ($staging.Count -eq 1 -and $os.Count -eq 1 -and $boot.Count -gt 0 -and $system.Count -gt 0) {
+        $protected = @($os + $boot + $system | Select-Object -ExpandProperty DiskNumber -Unique)
+        $numbers = @(@($staging[0].DiskNumber) + $protected | Select-Object -Unique)
+        $disks = @(Get-Disk -Number $numbers -ErrorAction Stop)
+        # A mounted image or storage pool can share a physical disk despite a different number.
+        $ambiguous = @($disks | Where-Object { $_.BusType -in 'Unknown', 'Virtual', 'File Backed Virtual', 'Spaces' })
+        if ($disks.Count -eq $numbers.Count -and $ambiguous.Count -eq 0) {
+            Write-Output "staging_disk=$($staging[0].DiskNumber)"
+            Write-Output "windows_disks=$($protected -join ',')"
+        }
+    }
+} catch {}
 Write-Output "volume_serial=$((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$letter'").VolumeSerialNumber)"
 $volume = Get-BitLockerVolume -MountPoint $letter
 if ($volume) { Write-Output "bitlocker_volume_status=$($volume.VolumeStatus)" }
@@ -489,6 +520,24 @@ mod tests {
     use std::rc::Rc;
 
     const FWBOOTMGR_ENUM: &str = "Firmware Boot Manager\n---------------------\nidentifier              {fwbootmgr}\ndisplayorder            {9dea862c-5cdd-4e70-acc1-f32b344d4795}\n                        {d7b6c2a0-1111-2222-3333-444455556666}\ntimeout                 0\n";
+
+    #[test]
+    fn staging_is_separate_only_with_known_disjoint_windows_disks() {
+        let root = Path::new("D:\\");
+        for (snapshot, separate) in [
+            ("staging_disk=2\nwindows_disks=0,1", true),
+            ("staging_disk=0\nwindows_disks=0,1", false),
+            ("staging_disk=1\nwindows_disks=0,1", false),
+            ("staging_disk=2\nwindows_disks=", false),
+            ("staging_disk=2\nwindows_disks=0,unknown", false),
+            ("staging_disk=2", false),
+        ] {
+            assert_eq!(
+                parse_windows_host_facts(snapshot, root).separate_staging_disk,
+                separate
+            );
+        }
+    }
 
     #[test]
     fn parses_facts_and_encryption_signals() {

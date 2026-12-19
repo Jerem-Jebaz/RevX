@@ -229,6 +229,7 @@ fn btrfs_devices(sysfs: &Path) -> Option<Vec<String>> {
 fn mount_backing_disks(
     runner: &mut dyn CommandRunner,
     mount: &MountRow,
+    loop_depth: u8,
 ) -> Option<std::collections::BTreeSet<String>> {
     let source = source_device(mount);
     let devices = if mount.fstype == "btrfs" {
@@ -255,14 +256,50 @@ fn mount_backing_disks(
         let output = runner
             .run_checked("lsblk", &["-snlpo", "NAME,TYPE", &device])
             .ok()?;
-        let mut parents = output
-            .lines()
-            .filter_map(|line| {
-                let (name, kind) = line.trim().split_once(char::is_whitespace)?;
-                (kind.trim() == "disk").then_some(name.to_string())
-            })
-            .peekable();
-        parents.peek()?;
+        let mut parents = std::collections::BTreeSet::new();
+        for line in output.lines() {
+            let (name, kind) = line.trim().split_once(char::is_whitespace)?;
+            match kind.trim() {
+                "disk" => {
+                    parents.insert(name.to_string());
+                }
+                "loop" => {
+                    let backing = runner
+                        .run_checked(
+                            "losetup",
+                            &[
+                                "--list",
+                                "--noheadings",
+                                "--output",
+                                "BACK-FILE",
+                                "--",
+                                name,
+                            ],
+                        )
+                        .ok()?;
+                    let path = backing.trim_end_matches(['\r', '\n']);
+                    if !Path::new(path).is_absolute() {
+                        return None;
+                    }
+                    let mount = runner
+                        .run_checked(
+                            "findmnt",
+                            &["-nr", "-o", "TARGET,SOURCE,FSTYPE", "--target", path],
+                        )
+                        .ok()?;
+                    let backing_mount = parse_findmnt_row(mount.lines().next()?)?;
+                    parents.extend(mount_backing_disks(
+                        runner,
+                        &backing_mount,
+                        loop_depth.checked_sub(1)?,
+                    )?);
+                }
+                _ => {}
+            }
+        }
+        if parents.is_empty() {
+            return None;
+        }
         disks.extend(parents);
     }
     (!disks.is_empty()).then_some(disks)
@@ -281,7 +318,7 @@ fn is_separate_staging_disk(
     {
         return false;
     }
-    let Some(staging_disks) = mount_backing_disks(runner, staging) else {
+    let Some(staging_disks) = mount_backing_disks(runner, staging, 0) else {
         return false;
     };
     if staging_disks.len() != 1 || staging_disks.contains(&source_device(staging)) {
@@ -316,7 +353,8 @@ fn is_separate_staging_disk(
         if !checked.insert((source_device(&mount), mount.fstype.clone())) {
             return true;
         }
-        mount_backing_disks(runner, &mount).is_some_and(|system| system.is_disjoint(&staging_disks))
+        mount_backing_disks(runner, &mount, 8)
+            .is_some_and(|system| system.is_disjoint(&staging_disks))
     })
 }
 
@@ -566,6 +604,20 @@ mod tests {
                     "lsblk -snlpo NAME,TYPE /dev/vda2" => "/dev/vda2 part\n/dev/vda disk",
                     "lsblk -snlpo NAME,TYPE /dev/vdb1" => "/dev/vdb1 part\n/dev/vdb disk",
                     "lsblk -snlpo NAME,TYPE /dev/vdb2" => "/dev/vdb2 part\n/dev/vdb disk",
+                    "lsblk -snlpo NAME,TYPE /dev/loop0" => "/dev/loop0 loop",
+                    "lsblk -snlpo NAME,TYPE /dev/loop1p1" => "/dev/loop1p1 part\n/dev/loop1 loop",
+                    "losetup --list --noheadings --output BACK-FILE -- /dev/loop0" => {
+                        "/home/test.img\n"
+                    }
+                    "losetup --list --noheadings --output BACK-FILE -- /dev/loop1" => {
+                        "/stage/test.img\n"
+                    }
+                    "findmnt -nr -o TARGET,SOURCE,FSTYPE --target /home/test.img" => {
+                        "/ /dev/vda2 ext4"
+                    }
+                    "findmnt -nr -o TARGET,SOURCE,FSTYPE --target /stage/test.img" => {
+                        "/stage /dev/vdb2 ext4"
+                    }
                     _ => "",
                 };
                 ScriptedCommandRunner::ok(output)
@@ -580,6 +632,8 @@ mod tests {
         assert!(separate(
             "/ /dev/vda2 ext4\n/home nas:/home nfs4\n/snap/foo /dev/loop0 squashfs"
         ));
+        assert!(separate("/ /dev/vda2 ext4\n/image /dev/loop0 ext4"));
+        assert!(!separate("/ /dev/vda2 ext4\n/image /dev/loop1p1 ext4"));
         assert!(!separate("/ /dev/vda2 ext4\n/nix /dev/vdb1 ext4"));
         assert!(!separate("/ /dev/vda2 ext4\n/boot/efi /dev/vdb1 vfat"));
         assert!(!separate("/ /dev/vda2[/root] btrfs"));
