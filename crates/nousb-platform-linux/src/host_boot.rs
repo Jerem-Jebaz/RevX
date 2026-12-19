@@ -179,8 +179,7 @@ pub fn linux_host_boot_facts(
         .ok()
         .and_then(|text| parse_df_available_bytes(&text));
     let esp = crate::mounted_esp();
-    let separate_staging_disk =
-        is_separate_staging_disk(runner, staging_root, &device, esp.as_deref());
+    let separate_staging_disk = is_separate_staging_disk(runner, &row, esp.as_deref());
     let missing_windows_setup_tools = if row.fstype == "vfat" {
         ["mount", "umount", "wimlib-imagex"]
             .into_iter()
@@ -213,50 +212,57 @@ pub fn linux_host_boot_facts(
 }
 
 #[cfg(target_os = "linux")]
+fn btrfs_devices(sysfs: &Path) -> Option<Vec<String>> {
+    for device in std::fs::read_dir(sysfs.join("devinfo")).ok()? {
+        let missing = std::fs::read_to_string(device.ok()?.path().join("missing")).ok()?;
+        if missing.trim() != "0" {
+            return None;
+        }
+    }
+    std::fs::read_dir(sysfs.join("devices"))
+        .ok()?
+        .map(|entry| Some(format!("/dev/{}", entry.ok()?.file_name().to_str()?)))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn mount_backing_disks(
     runner: &mut dyn CommandRunner,
-    mount: &Path,
+    mount: &MountRow,
 ) -> Option<std::collections::BTreeSet<String>> {
-    let sources = runner
-        .run_checked(
-            "findmnt",
-            &[
-                "-n",
-                "-o",
-                "FSTYPE,SOURCE,SOURCES",
-                "--evaluate",
-                "--target",
-                &mount.to_string_lossy(),
-            ],
-        )
-        .ok()?;
-    let mut fields = sources.split_whitespace();
-    let filesystem = fields.next()?;
-    if matches!(
-        filesystem,
-        "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "tmpfs" | "ramfs"
-    ) {
-        return Some(std::collections::BTreeSet::new());
-    }
-    let mut disks = std::collections::BTreeSet::new();
-    // SOURCES can contain extra rows for a multi-device filesystem.
-    for device in fields
-        .filter_map(|source| source.split('[').next())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let output = runner
-            .run_checked("lsblk", &["-snlpo", "NAME,TYPE", device])
+    let source = source_device(mount);
+    let devices = if mount.fstype == "btrfs" {
+        let uuid = runner
+            .run_checked("lsblk", &["-ndo", "UUID", &source])
             .ok()?;
-        let parents: Vec<_> = output
+        let uuid = uuid.trim();
+        if uuid.len() != 36
+            || !uuid
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return None;
+        }
+        // UUID lookup identifies the filesystem. The mounted filesystem's member list
+        // comes from the kernel, so a member absent from the udev cache is still checked.
+        btrfs_devices(&Path::new("/sys/fs/btrfs").join(uuid))?
+    } else {
+        vec![source]
+    };
+
+    let mut disks = std::collections::BTreeSet::new();
+    for device in devices {
+        let output = runner
+            .run_checked("lsblk", &["-snlpo", "NAME,TYPE", &device])
+            .ok()?;
+        let mut parents = output
             .lines()
             .filter_map(|line| {
                 let (name, kind) = line.trim().split_once(char::is_whitespace)?;
-                (kind.trim() == "disk").then(|| name.to_string())
+                (kind.trim() == "disk").then_some(name.to_string())
             })
-            .collect();
-        if parents.is_empty() {
-            return None;
-        }
+            .peekable();
+        parents.peek()?;
         disks.extend(parents);
     }
     (!disks.is_empty()).then_some(disks)
@@ -265,27 +271,53 @@ fn mount_backing_disks(
 #[cfg(target_os = "linux")]
 fn is_separate_staging_disk(
     runner: &mut dyn CommandRunner,
-    staging_root: &Path,
-    device: &str,
+    staging: &MountRow,
     esp: Option<&Path>,
 ) -> bool {
-    if matches!(staging_root.to_str(), Some("/" | "/boot")) || esp == Some(staging_root) {
+    if matches!(
+        staging.target.as_str(),
+        "/" | "/boot" | "/usr" | "/var" | "/home" | "/nix" | "/etc"
+    ) || esp == Some(Path::new(&staging.target))
+    {
         return false;
     }
-    let Some(staging) = mount_backing_disks(runner, staging_root) else {
+    let Some(staging_disks) = mount_backing_disks(runner, staging) else {
         return false;
     };
-    if staging.len() != 1 || staging.contains(device) {
+    if staging_disks.len() != 1 || staging_disks.contains(&source_device(staging)) {
         return false;
     }
-    // An OS can depend on partitions mounted separately from /.
-    ["/", "/boot", "/usr", "/var", "/home"]
-        .into_iter()
-        .map(Path::new)
-        .chain(esp)
-        .all(|mount| {
-            mount_backing_disks(runner, mount).is_some_and(|system| system.is_disjoint(&staging))
-        })
+    // Check the mounted filesystems, including system data mounted at distro-specific paths.
+    let Ok(mounts) =
+        runner.run_checked("findmnt", &["--real", "-nr", "-o", "TARGET,SOURCE,FSTYPE"])
+    else {
+        return false;
+    };
+    let Some(mounts) = mounts
+        .lines()
+        .map(parse_findmnt_row)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    if !mounts.iter().any(|mount| mount.target == "/") {
+        return false;
+    }
+    let mut checked = std::collections::BTreeSet::new();
+    mounts.into_iter().all(|mount| {
+        let media = matches!(mount.fstype.as_str(), "iso9660" | "udf" | "squashfs");
+        let remote = matches!(
+            mount.fstype.as_str(),
+            "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs"
+        );
+        if mount.target == staging.target || (mount.target != "/" && media) || remote {
+            return true;
+        }
+        if !checked.insert((source_device(&mount), mount.fstype.clone())) {
+            return true;
+        }
+        mount_backing_disks(runner, &mount).is_some_and(|system| system.is_disjoint(&staging_disks))
+    })
 }
 
 pub fn default_linux_staging_root() -> PathBuf {
@@ -526,58 +558,52 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn staging_must_be_disjoint_from_every_system_disk() {
-        fn separate(
-            root: &'static str,
-            boot: &'static str,
-            usr: &'static str,
-            home: &'static str,
-        ) -> bool {
-            let mut runner = nousb_core::ScriptedCommandRunner::new(move |call| {
+        fn separate(mounts: &'static str) -> bool {
+            let mut runner = ScriptedCommandRunner::new(move |call| {
                 let output = match call {
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /" => root,
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /boot" => boot,
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /usr" => usr,
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /var" => root,
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /home" => home,
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /boot/efi" => {
-                        "vfat /dev/vda1"
-                    }
-                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /stage" => {
-                        "ext4 /dev/vdb2 /dev/vdb2"
-                    }
+                    "findmnt --real -nr -o TARGET,SOURCE,FSTYPE" => mounts,
                     "lsblk -snlpo NAME,TYPE /dev/vda1" => "/dev/vda1 part\n/dev/vda disk",
                     "lsblk -snlpo NAME,TYPE /dev/vda2" => "/dev/vda2 part\n/dev/vda disk",
+                    "lsblk -snlpo NAME,TYPE /dev/vdb1" => "/dev/vdb1 part\n/dev/vdb disk",
                     "lsblk -snlpo NAME,TYPE /dev/vdb2" => "/dev/vdb2 part\n/dev/vdb disk",
                     _ => "",
                 };
-                nousb_core::ScriptedCommandRunner::ok(output)
+                ScriptedCommandRunner::ok(output)
             });
-            is_separate_staging_disk(
-                &mut runner,
-                Path::new("/stage"),
-                "/dev/vdb2",
-                Some(Path::new("/boot/efi")),
-            )
+            let staging = parse_findmnt_row("/stage /dev/vdb2 ext4 /").unwrap();
+            is_separate_staging_disk(&mut runner, &staging, Some(Path::new("/boot/efi")))
         }
 
-        let system = "ext4 /dev/vda2";
-        let staging = "ext4 /dev/vdb2";
         assert!(separate(
-            "btrfs /dev/vda2[/root] /dev/vda2",
-            system,
-            system,
-            system
+            "/ /dev/vda2 ext4\n/boot/efi /dev/vda1 vfat\n/stage /dev/vdb2 ext4"
         ));
-        assert!(separate(system, system, system, "nfs4 nas:/home nas:/home"));
-        assert!(!separate(
-            "btrfs /dev/vda2[/root] /dev/vda2\n /dev/vdb2",
-            system,
-            system,
-            system
+        assert!(separate(
+            "/ /dev/vda2 ext4\n/home nas:/home nfs4\n/snap/foo /dev/loop0 squashfs"
         ));
-        assert!(!separate(system, staging, system, system));
-        assert!(!separate(system, system, staging, system));
-        assert!(!separate("overlay overlay", system, system, system));
+        assert!(!separate("/ /dev/vda2 ext4\n/nix /dev/vdb1 ext4"));
+        assert!(!separate("/ /dev/vda2 ext4\n/boot/efi /dev/vdb1 vfat"));
+        assert!(!separate("/ /dev/vda2[/root] btrfs"));
+        assert!(!separate("/stage /dev/vdb2 ext4"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn btrfs_members_include_all_kernel_devices_and_detect_missing_members() {
+        use std::fs;
+        let sysfs = std::env::temp_dir().join(format!("nousb-btrfs-{}", std::process::id()));
+        fs::create_dir_all(sysfs.join("devices")).unwrap();
+        for (id, device) in [(1, "vda2"), (2, "vdb1")] {
+            let info = sysfs.join(format!("devinfo/{id}"));
+            fs::create_dir_all(&info).unwrap();
+            fs::write(info.join("missing"), "0\n").unwrap();
+            fs::write(sysfs.join("devices").join(device), "").unwrap();
+        }
+        let mut disks = btrfs_devices(&sysfs).unwrap();
+        disks.sort();
+        assert_eq!(disks, ["/dev/vda2", "/dev/vdb1"]);
+        fs::write(sysfs.join("devinfo/2/missing"), "1\n").unwrap();
+        assert!(btrfs_devices(&sysfs).is_none());
+        fs::remove_dir_all(sysfs).unwrap();
     }
 
     #[test]
