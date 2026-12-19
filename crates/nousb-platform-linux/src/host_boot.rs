@@ -178,7 +178,9 @@ pub fn linux_host_boot_facts(
         .run_checked("df", &["-PB1", "--", &root])
         .ok()
         .and_then(|text| parse_df_available_bytes(&text));
-    let separate_staging_disk = row.fstype == "vfat" && is_separate_staging_disk(runner, &device);
+    let esp = crate::mounted_esp();
+    let separate_staging_disk =
+        is_separate_staging_disk(runner, staging_root, &device, esp.as_deref());
     let missing_windows_setup_tools = if row.fstype == "vfat" {
         ["mount", "umount", "wimlib-imagex"]
             .into_iter()
@@ -211,31 +213,79 @@ pub fn linux_host_boot_facts(
 }
 
 #[cfg(target_os = "linux")]
-fn is_separate_staging_disk(runner: &mut dyn CommandRunner, device: &str) -> bool {
-    fn disks(runner: &mut dyn CommandRunner, device: &str) -> Option<Vec<String>> {
+fn mount_backing_disks(
+    runner: &mut dyn CommandRunner,
+    mount: &Path,
+) -> Option<std::collections::BTreeSet<String>> {
+    let sources = runner
+        .run_checked(
+            "findmnt",
+            &[
+                "-n",
+                "-o",
+                "FSTYPE,SOURCE,SOURCES",
+                "--evaluate",
+                "--target",
+                &mount.to_string_lossy(),
+            ],
+        )
+        .ok()?;
+    let mut fields = sources.split_whitespace();
+    let filesystem = fields.next()?;
+    if matches!(
+        filesystem,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "tmpfs" | "ramfs"
+    ) {
+        return Some(std::collections::BTreeSet::new());
+    }
+    let mut disks = std::collections::BTreeSet::new();
+    // SOURCES can contain extra rows for a multi-device filesystem.
+    for device in fields
+        .filter_map(|source| source.split('[').next())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
         let output = runner
             .run_checked("lsblk", &["-snlpo", "NAME,TYPE", device])
             .ok()?;
-        let disks: Vec<_> = output
+        let parents: Vec<_> = output
             .lines()
             .filter_map(|line| {
                 let (name, kind) = line.trim().split_once(char::is_whitespace)?;
                 (kind.trim() == "disk").then(|| name.to_string())
             })
             .collect();
-        (!disks.is_empty()).then_some(disks)
+        if parents.is_empty() {
+            return None;
+        }
+        disks.extend(parents);
     }
-    let Some(staging) = disks(runner, device) else {
+    (!disks.is_empty()).then_some(disks)
+}
+
+#[cfg(target_os = "linux")]
+fn is_separate_staging_disk(
+    runner: &mut dyn CommandRunner,
+    staging_root: &Path,
+    device: &str,
+    esp: Option<&Path>,
+) -> bool {
+    if matches!(staging_root.to_str(), Some("/" | "/boot")) || esp == Some(staging_root) {
+        return false;
+    }
+    let Some(staging) = mount_backing_disks(runner, staging_root) else {
         return false;
     };
-    if staging.len() != 1 || staging.iter().any(|disk| disk == device) {
+    if staging.len() != 1 || staging.contains(device) {
         return false;
     }
-    let Ok(root_device) = runner.run_checked("findmnt", &["-no", "SOURCE", "--target", "/"]) else {
-        return false;
-    };
-    let root_device = root_device.trim().split('[').next().unwrap_or_default();
-    disks(runner, root_device).is_some_and(|root| !root.contains(&staging[0]))
+    // An OS can depend on partitions mounted separately from /.
+    ["/", "/boot", "/usr", "/var", "/home"]
+        .into_iter()
+        .map(Path::new)
+        .chain(esp)
+        .all(|mount| {
+            mount_backing_disks(runner, mount).is_some_and(|system| system.is_disjoint(&staging))
+        })
 }
 
 pub fn default_linux_staging_root() -> PathBuf {
@@ -472,6 +522,63 @@ mod tests {
     use nousb_core::{EspMount, HostBootBackend, ScriptedCommandRunner};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_must_be_disjoint_from_every_system_disk() {
+        fn separate(
+            root: &'static str,
+            boot: &'static str,
+            usr: &'static str,
+            home: &'static str,
+        ) -> bool {
+            let mut runner = nousb_core::ScriptedCommandRunner::new(move |call| {
+                let output = match call {
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /" => root,
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /boot" => boot,
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /usr" => usr,
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /var" => root,
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /home" => home,
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /boot/efi" => {
+                        "vfat /dev/vda1"
+                    }
+                    "findmnt -n -o FSTYPE,SOURCE,SOURCES --evaluate --target /stage" => {
+                        "ext4 /dev/vdb2 /dev/vdb2"
+                    }
+                    "lsblk -snlpo NAME,TYPE /dev/vda1" => "/dev/vda1 part\n/dev/vda disk",
+                    "lsblk -snlpo NAME,TYPE /dev/vda2" => "/dev/vda2 part\n/dev/vda disk",
+                    "lsblk -snlpo NAME,TYPE /dev/vdb2" => "/dev/vdb2 part\n/dev/vdb disk",
+                    _ => "",
+                };
+                nousb_core::ScriptedCommandRunner::ok(output)
+            });
+            is_separate_staging_disk(
+                &mut runner,
+                Path::new("/stage"),
+                "/dev/vdb2",
+                Some(Path::new("/boot/efi")),
+            )
+        }
+
+        let system = "ext4 /dev/vda2";
+        let staging = "ext4 /dev/vdb2";
+        assert!(separate(
+            "btrfs /dev/vda2[/root] /dev/vda2",
+            system,
+            system,
+            system
+        ));
+        assert!(separate(system, system, system, "nfs4 nas:/home nas:/home"));
+        assert!(!separate(
+            "btrfs /dev/vda2[/root] /dev/vda2\n /dev/vdb2",
+            system,
+            system,
+            system
+        ));
+        assert!(!separate(system, staging, system, system));
+        assert!(!separate(system, system, staging, system));
+        assert!(!separate("overlay overlay", system, system, system));
+    }
 
     #[test]
     fn parses_efibootmgr_listing() {

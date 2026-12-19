@@ -91,7 +91,8 @@ What this does not prove: firmware other than OVMF, NTFS staging, BitLocker or L
 - On BitLocker systems, have the recovery key ready. NoUSB does not modify Windows Boot Manager, but firmware changes can still trigger a recovery prompt on some machines.
 - Keep the project, or at least its `.nousb/` folder, outside OneDrive, Dropbox, or similar sync folders.
 - Have at least ISO size + 1 GiB free on the staging volume, and about 64 MiB free on the ESP.
-- If you intend to erase or replace the current OS disk, stage the ISO on a separate unencrypted disk. In one Ubuntu 26.04.1 Desktop VM test, the installer reached the desktop with `toram` but still could not get exclusive access to the disk containing the staged ISO.
+- **Ubuntu Desktop erase-disk tests require a separate, unencrypted staging disk.** Mount it and point RevX at its volume root. Select the system disk in the installer and leave the staging disk intact. With about 8 GiB of RAM, Ubuntu 24.04.4 Desktop boots without `toram` and can keep the source partition busy behind a loop device. Ubuntu's installer can wipe boot and filesystem signatures before failing with `EBUSY` (`curtin.util.NotExclusiveError`), leaving the original OS unbootable. Exclusive-access failure was also observed with `toram` in an Ubuntu 26.04.1 Desktop VM.
+- If the Ubuntu installer fails, copy `/var/log/installer/` (especially `curtin-install.log` and Subiquity logs), `journalctl -b`, `/proc/cmdline`, `lsblk -f`, and `findmnt` to a separate drive before rebooting. Logs from the live session can be lost on reboot.
 
 ## Build a real-boot binary
 
@@ -132,10 +133,10 @@ nousb boot plan ubuntu-24.04-desktop                 # read-only; lists every bl
 nousb boot plan ubuntu-24.04-desktop --staging-root D:\    # pick another unencrypted volume
 ```
 
-Do not continue until `Ready: yes`. Then, in an **elevated** shell (Administrator on Windows, `sudo` on Linux):
+Continue when the plan says `Ready: yes`. Use the exact phrase shown in the preview and pass the same staging root when arming. For Ubuntu-family media, if RevX cannot verify a separate staging disk, the phrase includes `AND KEEP THE STAGING DISK`. This is for live sessions or installations to another disk. Run these commands in an **elevated** shell (Administrator on Windows, `sudo` on Linux):
 
 ```sh
-nousb boot arm ubuntu-24.04-desktop "BOOT ONCE INTO ubuntu-24.04-desktop"
+nousb boot arm ubuntu-24.04-desktop "<exact phrase from the plan>"
 nousb boot status
 ```
 

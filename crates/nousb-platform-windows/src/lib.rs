@@ -2631,6 +2631,38 @@ fn escape_json(value: &str) -> String {
     nousb_core::escape_json(value)
 }
 
+/// A sleep request owned by the desktop event-loop thread.
+#[cfg(target_os = "windows")]
+pub struct SleepInhibitor(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(target_os = "windows")]
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+#[cfg(target_os = "windows")]
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+
+#[cfg(target_os = "windows")]
+pub fn inhibit_sleep() -> std::io::Result<SleepInhibitor> {
+    // SAFETY: The argument contains documented execution-state flags only.
+    if unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } == 0 {
+        return Err(std::io::Error::other("Windows declined the sleep request"));
+    }
+    Ok(SleepInhibitor(std::marker::PhantomData))
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SleepInhibitor {
+    fn drop(&mut self) {
+        // SAFETY: The guard is thread-bound; this clears the request on the owning thread.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2679,6 +2711,20 @@ recovery_partition=1
         assert!(hints.boot_managers[0].starts_with("Windows Boot Manager"));
         assert_eq!(hints.network_boot_entries, None);
         assert!(hints.unknowns.iter().any(|item| item.contains("BCD")));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn desktop_sleep_inhibitor_releases_the_thread_request() {
+        let guard = inhibit_sleep().unwrap();
+        // SAFETY: Reapplying the same flags returns the thread's previous state.
+        let active = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        assert_ne!(active & ES_SYSTEM_REQUIRED, 0);
+        drop(guard);
+        // SAFETY: Clearing the request again returns the state after dropping the guard.
+        let released = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        assert_ne!(released, 0);
+        assert_eq!(released & ES_SYSTEM_REQUIRED, 0);
     }
 
     #[cfg(target_os = "windows")]

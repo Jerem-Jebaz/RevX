@@ -240,6 +240,31 @@ pub fn real_boot_changes_enabled() -> bool {
     cfg!(feature = "real-linux-boot")
 }
 
+/// Holds a logind sleep and idle inhibitor while the returned pipe is open.
+/// Closing the pipe lets `cat` exit, including if the parent process is terminated.
+#[cfg(target_os = "linux")]
+pub fn inhibit_sleep() -> std::io::Result<std::process::ChildStdin> {
+    use std::io;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("systemd-inhibit")
+        .args([
+            "--what=sleep:idle",
+            "--who=RevX",
+            "--why=Installer downloads and staging may be active",
+            "--mode=block",
+            "cat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let lease = child.stdin.take();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    lease.ok_or_else(|| io::Error::other("could not open the logind inhibitor pipe"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -86,6 +86,7 @@ jobs:
             if [ "${{ matrix.archive }}" = "zip" ]; then
               (cd dist && 7z a "$name.zip" "$name" >/dev/null)
             else
+              cp apps/desktop/src-tauri/icons/icon.png "dist/$name/revx-icon.png"
               tar -C dist -czf "dist/$name.tar.gz" "$name"
             fi
             rm -rf "dist/$name"

@@ -24,9 +24,11 @@ The v0.1.2 desktop app completed **Nobara 44 → Windows 11 25H2 → NixOS 26.11
 
 ## Launch RevX without installing it
 
-Run the command for the OS you are currently using. The launcher fetches the most recently published GitHub release, including prereleases, verifies the archive's SHA-256, opens RevX, and removes the temporary files when you close the app. Both commands are for x86-64 PCs. Linux needs `jq`, WebKitGTK 4.1, and a graphical session. Windows needs WebView2.
+Run the command for the OS you are currently using. The launcher fetches the most recently published GitHub release, including prereleases, verifies the archive's SHA-256, opens RevX, and removes the temporary files when you close the app. Both commands are for x86-64 PCs. Windows needs WebView2.
 
 **Linux terminal**
+
+You need Python 3, WebKitGTK 4.1, and a graphical session. If a library is missing, install `libwebkit2gtk-4.1-0` on Ubuntu/Debian or `webkit2gtk4.1` on Fedora. For a terminal-only check, pass `-- --doctor` after `bash -c "$launcher"`. The check only needs the terminal tools and Python 3.
 
 ```bash
 launcher=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/jebarson-caleb/RevX/main/scripts/launch.sh) &&
@@ -43,6 +45,8 @@ $launcher = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/jebarson-c
 ### Help test RevX on a real PC
 
 Have a backed-up x86-64 UEFI PC running Linux or Windows? Run the command for your current OS to open the latest boot-enabled RevX release. In **Boot once**, select your target OS and ISO, review the preflight, and follow the typed confirmations. [Physical testing guide](https://github.com/jebarson-caleb/RevX/blob/main/docs/PHYSICAL_TESTING.md)
+
+**Ubuntu Desktop erase-disk testing:** Stage the ISO on a separate, unencrypted physical disk and leave that disk intact in the installer. Even with `toram`, erasing the staging disk can fail after Ubuntu has already wiped boot or filesystem signatures and left the current OS unbootable. An 8 GiB machine boots Ubuntu 24.04.4 Desktop without `toram`.
 
 **Linux (Bash)**
 
@@ -67,7 +71,7 @@ After rebooting back into the original OS, use the same boot-enabled command to 
 cargo build --release -p nousb --features real-windows-boot     # or real-linux-boot
 nousb image download ubuntu-24.04-desktop                        # or: --iso <copy you already have>
 nousb boot plan ubuntu-24.04-desktop                             # must say "Ready: yes"
-nousb boot arm ubuntu-24.04-desktop "BOOT ONCE INTO ubuntu-24.04-desktop"   # elevated
+nousb boot arm ubuntu-24.04-desktop "<exact phrase from the plan>"  # elevated, same staging root
 # reboot, try the live system, reboot back, then:
 nousb boot cleanup "CLEAN UP NOUSB BOOT"
 ```
@@ -174,7 +178,7 @@ nousb vm qemu rehearse-current-os-one-shot "RUN DISPOSABLE CURRENT OS UEFI ONE-S
 nousb boot plan <profile> [--iso <path>] [--staging-root <volume-root>]
 nousb boot plan custom --iso <linux-live.iso> [--sha256 <hex>]
 nousb boot plan windows-11 --iso <windows.iso> --staging-root <empty-fat32> [--sha256 <hex>]
-nousb boot arm <profile> "BOOT ONCE INTO <profile>"
+nousb boot arm <profile> "<exact phrase from the plan>"
 nousb boot status
 nousb boot cleanup "CLEAN UP NOUSB BOOT"
 nousb plan boot-once <profile>
