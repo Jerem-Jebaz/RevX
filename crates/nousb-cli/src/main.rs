@@ -1748,7 +1748,7 @@ fn print_help() {
     println!("  nousb boot plan custom --iso <linux-live.iso> [--sha256 <hex>]  (your own ISO)");
     println!("  nousb boot plan windows-11 --iso <windows.iso> --staging-root <empty-fat32> [--sha256 <hex>]");
     println!(
-        "  nousb boot arm <profile> \"BOOT ONCE INTO <profile>\"  (real-boot build, elevated)"
+        "  nousb boot arm <profile> \"<confirmation from boot plan>\"  (real-boot build, elevated)"
     );
     println!("  nousb boot status");
     println!("  nousb boot cleanup \"{CLEANUP_CONFIRMATION_PHRASE}\"");

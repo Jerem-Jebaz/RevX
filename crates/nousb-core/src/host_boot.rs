@@ -9,7 +9,7 @@
 //!
 //! Planning is pure and works in every build. Execution needs a [`HostBootBackend`]; real
 //! backends exist only in the platform crates behind `real-windows-boot` / `real-linux-boot`,
-//! and every run requires the exact typed phrase from [`arm_confirmation_phrase`].
+//! and every run requires the exact typed phrase in the plan preview.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -92,6 +92,19 @@ impl IsoVerification {
 
 pub fn arm_confirmation_phrase(profile_id: &str) -> String {
     format!("BOOT ONCE INTO {profile_id}")
+}
+
+fn live_arm_confirmation_phrase(
+    profile_id: &str,
+    family: LiveBootFamily,
+    facts: &HostBootFacts,
+) -> String {
+    let phrase = arm_confirmation_phrase(profile_id);
+    if family == LiveBootFamily::Casper && !facts.separate_staging_disk {
+        format!("{phrase} AND KEEP THE STAGING DISK")
+    } else {
+        phrase
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -876,6 +889,18 @@ fn plan_from_source(
         );
     }
 
+    if recipe.family == LiveBootFamily::Casper {
+        if !facts.separate_staging_disk {
+            warnings.push(
+                "RevX could not verify that staging is on a disk separate from the current OS. To replace the current OS, first move staging to a separate unencrypted disk.".into(),
+            );
+        }
+        warnings.push(format!(
+            "Keep the disk that contains {} intact in the installer, even when toram is enabled. Erasing the staging disk can fail with a device-busy error after Ubuntu has already wiped boot or filesystem signatures, leaving the current OS unbootable.",
+            facts.staging_volume_root.display()
+        ));
+    }
+
     let token = format!("{}-{}", source.profile_id, now_stamp());
     let staging_relative_dir = format!("{HOST_BOOT_STAGING_DIR}/{token}");
     let prefix = facts.staging_grub_prefix.trim_end_matches('/');
@@ -1000,7 +1025,7 @@ fn plan_from_source(
 
     Ok(HostBootPlan {
         id: format!("host-boot-{token}"),
-        confirmation_phrase: arm_confirmation_phrase(&source.profile_id),
+        confirmation_phrase: live_arm_confirmation_phrase(&source.profile_id, recipe.family, facts),
         profile_id: source.profile_id,
         profile_name: source.profile_name,
         host_os: facts.os_name.clone(),
@@ -1446,6 +1471,14 @@ fn arm_with_extractor(
     }
     // Re-check live facts with whatever elevation the caller now has.
     let facts = backend.facts(&plan.staging_volume_root)?;
+    if plan.recipe.family == LiveBootFamily::Casper
+        && confirmation
+            != live_arm_confirmation_phrase(&plan.profile_id, plan.recipe.family, &facts)
+    {
+        return Err(NoUsbError::UnsafeExecution(
+            "staging disk separation changed after planning; preview the plan again and use its confirmation phrase".into(),
+        ));
+    }
     let (mut blockers, _) = host_preflight(
         &facts,
         plan.recipe.family,
@@ -2604,7 +2637,10 @@ mod tests {
             plan_host_one_shot_custom(&iso, None, &facts(&dir), "fake-host-boot", true).unwrap();
         assert!(plan.ready(), "{:?}", plan.blockers);
         assert_eq!(plan.profile_id, CUSTOM_PROFILE_ID);
-        assert_eq!(plan.confirmation_phrase, "BOOT ONCE INTO custom");
+        assert_eq!(
+            plan.confirmation_phrase,
+            "BOOT ONCE INTO custom AND KEEP THE STAGING DISK"
+        );
         assert_eq!(plan.iso_verification, IsoVerification::Unverified);
         assert_eq!(plan.target_kind, BootTargetKind::LinuxLive);
         assert_eq!(plan.recipe.family, LiveBootFamily::Casper);
@@ -2993,11 +3029,48 @@ mod tests {
         }
         assert_eq!(
             plan.confirmation_phrase,
-            "BOOT ONCE INTO ubuntu-24.04-desktop"
+            "BOOT ONCE INTO ubuntu-24.04-desktop AND KEEP THE STAGING DISK"
         );
         assert!(plan.write_disk_info);
         assert!(!plan.ram_copy);
         serde_json::from_str::<serde_json::Value>(&plan.to_json()).unwrap();
+    }
+
+    #[test]
+    fn casper_staging_warning_survives_toram_and_rechecks_disk_separation() {
+        let dir = scratch("casper-staging");
+        let iso = dir.join("source.iso");
+        write_live_iso(&iso, UBUNTU_CFG);
+        let mut host = facts(&dir);
+        host.memory_total_mb = Some(16 * 1024);
+        let mut plan =
+            plan_host_one_shot_custom(&iso, None, &host, "fake-host-boot", true).unwrap();
+        assert!(plan.ram_copy);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|text| text.contains("even when toram is enabled")));
+        assert!(plan
+            .confirmation_phrase
+            .ends_with("AND KEEP THE STAGING DISK"));
+
+        host.separate_staging_disk = true;
+        plan = plan_host_one_shot_custom(&iso, None, &host, "fake-host-boot", true).unwrap();
+        assert_eq!(plan.confirmation_phrase, "BOOT ONCE INTO custom");
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|text| text.contains("leaving the current OS unbootable")));
+        host.separate_staging_disk = false;
+        let mut backend = FakeHostBootBackend::new(host, dir.join("esp"));
+        let error =
+            arm_host_one_shot(&dir, &plan, &mut backend, &plan.confirmation_phrase).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("staging disk separation changed"));
+        assert!(load_host_boot_state(&dir).unwrap().is_none());
+        assert!(backend.boot_next.is_none() && backend.entries.len() == 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

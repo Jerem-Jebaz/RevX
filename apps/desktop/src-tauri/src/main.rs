@@ -6,6 +6,7 @@
 //! Commands return the same JSON the CLI prints with `--json`, so the UI and CLI never diverge.
 
 use std::path::PathBuf;
+use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
 use nousb_core::{
@@ -464,7 +465,33 @@ async fn host_boot_restart(confirmation: String) -> CommandResult {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    let _inhibitor = {
+        let (shutdown, app_lifetime) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || match nousb_platform_linux::inhibit_sleep() {
+            Ok(_lease) => {
+                let _ = app_lifetime.recv();
+            }
+            Err(error) => eprintln!("RevX could not keep the system awake: {error}"),
+        });
+        shutdown
+    };
+    #[cfg(target_os = "windows")]
+    let inhibitor = nousb_platform_windows::inhibit_sleep();
+    #[cfg(target_os = "windows")]
+    if let Err(error) = &inhibitor {
+        eprintln!("RevX could not keep the system awake: {error}");
+    }
+
     tauri::Builder::default()
+        .setup(|app| {
+            if let (Some(window), Some(icon)) =
+                (app.get_webview_window("main"), app.default_window_icon())
+            {
+                window.set_icon(icon.clone())?;
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             inventory,

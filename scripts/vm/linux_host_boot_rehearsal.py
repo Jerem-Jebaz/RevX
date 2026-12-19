@@ -75,7 +75,10 @@ settled)
   run "$N" doctor
   run "$N" boot plan "$P" --iso "$ISO"
   run "$N" boot arm "$P" "BOOT ONCE INTO wrong-profile" --iso "$ISO" && finish FAIL "wrong phrase was accepted"
-  run "$N" boot arm "$P" "BOOT ONCE INTO $P" --iso "$ISO" || finish FAIL "arm failed"
+  phrase=$("$N" --json boot plan "$P" --iso "$ISO" |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["confirmation_phrase"])') ||
+    finish FAIL "could not read the plan confirmation"
+  run "$N" boot arm "$P" "$phrase" --iso "$ISO" || finish FAIL "arm failed"
   run "$N" boot status; dump
   [ "$(field BootOrder)" = "$(cat base_order)" ] || finish FAIL "arm changed BootOrder"
   [ -n "$(field BootNext)" ] || finish FAIL "arm did not set BootNext"

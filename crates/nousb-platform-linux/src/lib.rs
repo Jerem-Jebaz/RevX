@@ -240,9 +240,74 @@ pub fn real_boot_changes_enabled() -> bool {
     cfg!(feature = "real-linux-boot")
 }
 
+/// Holds a logind sleep and idle inhibitor while the returned pipe is open.
+/// Call off the UI thread because logind may require authorization.
+/// Closing the pipe lets `cat` exit, including if the parent process is terminated.
+#[cfg(target_os = "linux")]
+pub fn inhibit_sleep() -> std::io::Result<std::process::ChildStdin> {
+    let mut command = std::process::Command::new("systemd-inhibit");
+    command.args([
+        "--what=sleep:idle",
+        "--who=RevX",
+        "--why=Installer downloads and staging may be active",
+        "--mode=block",
+        "sh",
+        "-c",
+        // systemd-inhibit starts the command only after logind grants the lock.
+        "printf R; exec cat",
+    ]);
+    wait_for_inhibitor(command)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_inhibitor(
+    mut command: std::process::Command,
+) -> std::io::Result<std::process::ChildStdin> {
+    use std::io::{self, Read};
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let lease = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing inhibitor input pipe"))?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing inhibitor output pipe"))?;
+    let mut marker = [0];
+    let ready = output.read_exact(&mut marker).is_ok() && marker[0] == b'R';
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    if ready {
+        Ok(lease)
+    } else {
+        Err(io::Error::other("logind did not grant the sleep inhibitor"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_inhibitor_requires_the_childs_confirmation() {
+        use std::process::Command;
+
+        let mut denied = Command::new("sh");
+        denied.args(["-c", "exit 1"]);
+        assert!(wait_for_inhibitor(denied).is_err());
+
+        let mut granted = Command::new("sh");
+        granted.args(["-c", "printf R; exec cat"]);
+        assert!(wait_for_inhibitor(granted).is_ok());
+    }
 
     #[test]
     fn finds_the_esp_mount_and_ignores_non_fat_boot() {

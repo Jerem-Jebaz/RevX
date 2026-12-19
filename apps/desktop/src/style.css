@@ -247,3 +247,9 @@ pre {
     font-size: 28px;
   }
 }
+
+.confirmation-feedback:not(:empty) {
+  display: block;
+  margin-block: 0.35rem;
+  color: #9c271b;
+}

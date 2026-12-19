@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useId, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   bridge,
@@ -178,6 +178,30 @@ function useDebounced<T>(value: T, delay = 500): T {
 
 const mib = (bytes: number): string => `${Math.round(bytes / (1024 * 1024))} MiB`;
 
+function ConfirmationField({ expected, action, value, disabled, onChange }: {
+  expected: string;
+  action: string;
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  const hintId = useId();
+  const mismatch = value.length > 0 && value !== expected;
+  return (
+    <>
+      <label>
+        Type <code>{expected}</code> {action}{" "}
+        <input value={value} disabled={disabled} autoCapitalize="off" spellCheck={false}
+          aria-invalid={mismatch} aria-describedby={mismatch ? hintId : undefined}
+          onChange={(event) => onChange(event.target.value)} />
+      </label>
+      <span id={hintId} className="confirmation-feedback" aria-live="polite">
+        {mismatch ? "The phrase must match exactly, including capitalization and spaces." : ""}
+      </span>
+    </>
+  );
+}
+
 /** Download state of a pinned image, with the typed-phrase download control. */
 function ImagePanel({ profile, onChanged }: { profile: string; onChanged: () => void }) {
   const status = useBridge<ImageStatus>(() => bridge.imageStatus(profile), [profile]);
@@ -230,10 +254,8 @@ function ImagePanel({ profile, onChanged }: { profile: string; onChanged: () => 
       {message && <p className="muted">{message}</p>}
       {!data.present && (
         <p>
-          <label>
-            Type <code>{downloadPhrase(profile)}</code> to download{" "}
-            <input value={phrase} disabled={active} onChange={(event) => setPhrase(event.target.value)} />
-          </label>{" "}
+          <ConfirmationField expected={downloadPhrase(profile)} action="to download"
+            value={phrase} disabled={active} onChange={setPhrase} />{" "}
           <button className="copy" disabled={!isLive() || active || phrase !== downloadPhrase(profile)} onClick={start}>
             {active ? "Downloading..." : data.partial_bytes > 0 ? "Resume download" : "Download and verify"}
           </button>
@@ -298,6 +320,9 @@ function BootOnce() {
   const data = sourceSettled && !plan.loading ? plan.data : null;
   const pending = status.data && ["preparing", "armed", "failed"].includes(status.data.phase);
   const armable = data?.execution_enabled;
+  const confirmationPhrase = pending
+    ? CLEANUP_PHRASE
+    : data?.execution_enabled && data.blockers.length === 0 ? data.confirmation_phrase : null;
   const restartPhrase = status.data?.phase === "armed" && `RESTART INTO ${status.data.profile_id}`;
   return (
     <section>
@@ -390,12 +415,10 @@ function BootOnce() {
           {!armable && <p className="muted">This target is plan-only.</p>}
         </>
       )}
-      {(pending || (armable && data?.execution_enabled && data.blockers.length === 0)) && (
+      {confirmationPhrase && (
         <p>
-          <label>
-            Type <code>{pending ? CLEANUP_PHRASE : data?.confirmation_phrase}</code> to confirm{" "}
-            <input value={phrase} disabled={busy} onChange={(event) => setPhrase(event.target.value)} />
-          </label>
+          <ConfirmationField expected={confirmationPhrase} action="to confirm"
+            value={phrase} disabled={busy} onChange={setPhrase} />
         </p>
       )}
       {pending ? (
@@ -406,10 +429,8 @@ function BootOnce() {
           </button>
           {restartPhrase && (
             <p>
-              <label>Type <code>{restartPhrase}</code> to restart the computer{" "}
-                <input value={restartConfirmation} disabled={busy}
-                  onChange={(event) => setRestartConfirmation(event.target.value)} />
-              </label>{" "}
+              <ConfirmationField expected={restartPhrase} action="to restart the computer"
+                value={restartConfirmation} disabled={busy} onChange={setRestartConfirmation} />{" "}
               <button className="copy" disabled={!isLive() || busy || status.loading || restartConfirmation !== restartPhrase}
                 onClick={() => {
                   setBusy(true);
