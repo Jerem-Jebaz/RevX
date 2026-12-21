@@ -34,7 +34,7 @@ try {
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
             [IO.File]::WriteAllText($metadataPath, '')
-            curl.exe @curlOptions @metadataHeaders --max-time 20 --output $metadataPath "https://api.github.com/repos/$repo/releases?per_page=100"
+            curl.exe @curlOptions @metadataHeaders --output $metadataPath "https://api.github.com/repos/$repo/releases?per_page=100"
             if ($LASTEXITCODE -ne 0) {
                 throw "curl exit code $LASTEXITCODE"
             }
