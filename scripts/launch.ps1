@@ -27,11 +27,37 @@ $metadataHeaders = @()
 if ($env:REVX_GITHUB_TOKEN) {
     $metadataHeaders = @('--header', "Authorization: Bearer $env:REVX_GITHUB_TOKEN")
 }
-$releases = curl.exe @curlOptions @metadataHeaders "https://api.github.com/repos/$repo/releases?per_page=100"
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not fetch release metadata from GitHub (curl exit code $LASTEXITCODE)."
+# Use curl's proxy settings, but read the response from a file. Windows
+# PowerShell's native stdout capture can return partial or empty JSON.
+$metadataPath = [IO.Path]::GetTempFileName()
+try {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            [IO.File]::WriteAllText($metadataPath, '')
+            curl.exe @curlOptions @metadataHeaders --output $metadataPath "https://api.github.com/repos/$repo/releases?per_page=100"
+            if ($LASTEXITCODE -ne 0) {
+                throw "curl exit code $LASTEXITCODE"
+            }
+            $metadata = [IO.File]::ReadAllText($metadataPath)
+            if ($metadata -notmatch '^\s*\[') {
+                throw 'Expected a JSON array of releases.'
+            }
+            try {
+                $releaseList = ConvertFrom-Json -InputObject $metadata -ErrorAction Stop
+            } catch {
+                throw 'GitHub returned invalid release JSON.'
+            }
+            break
+        } catch {
+            if ($attempt -eq 3) {
+                throw "Could not read release metadata from GitHub: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds $attempt
+        }
+    }
+} finally {
+    Remove-Item -LiteralPath $metadataPath -Force
 }
-$releaseList = ConvertFrom-Json -InputObject ($releases -join "`n")
 $latest = $releaseList |
     Where-Object { -not $_.draft -and $_.published_at } |
     Sort-Object -Property { [datetimeoffset] $_.published_at } -Descending |
