@@ -13,7 +13,7 @@ $assets = foreach ($suffix in '', '-boot-enabled') {
     $hash = (Get-FileHash -LiteralPath (Join-Path $archiveRoot $name) -Algorithm SHA256).Hash.ToLowerInvariant()
     [ordered]@{ name = $name; state = 'uploaded'; digest = "sha256:$hash" }
 }
-$metadata = ConvertTo-Json -Depth 5 -InputObject @(
+$fixtureMetadata = ConvertTo-Json -Depth 5 -InputObject @(
     @{ tag_name = 'v999.0.0'; draft = $true; published_at = '2099-01-01T00:00:00Z' }
     @{
         tag_name = $ReleaseTag
@@ -36,7 +36,7 @@ function curl.exe {
         $content = switch ($state.Requests % 3) {
             1 { '' }
             2 { '[{"tag_name":"v0.0.0' }
-            0 { $metadata }
+            0 { $fixtureMetadata }
         }
         if ([IO.File]::ReadAllText($outputPath) -ne '') { throw 'Metadata output file was not reset.' }
         [IO.File]::WriteAllText($outputPath, $content)
