@@ -23,15 +23,37 @@ if (-not $isX64Windows) {
 
 $repo = 'jebarson-caleb/RevX'
 $curlOptions = @('-q', '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https')
-$metadataHeaders = @()
+$metadataHeaders = @{ Accept = 'application/vnd.github+json' }
 if ($env:REVX_GITHUB_TOKEN) {
-    $metadataHeaders = @('--header', "Authorization: Bearer $env:REVX_GITHUB_TOKEN")
+    $metadataHeaders.Authorization = "Bearer $env:REVX_GITHUB_TOKEN"
 }
-$releases = curl.exe @curlOptions @metadataHeaders "https://api.github.com/repos/$repo/releases?per_page=100"
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not fetch release metadata from GitHub (curl exit code $LASTEXITCODE)."
+$metadataRequest = @{
+    Uri = "https://api.github.com/repos/$repo/releases?per_page=100"
+    Headers = $metadataHeaders
+    UseBasicParsing = $true
+    MaximumRedirection = 0
+    TimeoutSec = 20
+    ErrorAction = 'Stop'
 }
-$releaseList = ConvertFrom-Json -InputObject ($releases -join "`n")
+# Keep the JSON response in PowerShell. Native stdout capture can yield partial or
+# empty metadata in Windows PowerShell even when curl reports a successful exit.
+for ($attempt = 1; $attempt -le 3; $attempt++) {
+    try {
+        $response = Invoke-WebRequest @metadataRequest
+        if ([string]$response.Content -notmatch '^\s*\[') {
+            throw 'Expected a JSON array of releases.'
+        }
+        $releaseList = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
+        break
+    } catch {
+        $status = [int]$_.Exception.Response.StatusCode
+        $permanentFailure = $status -ge 400 -and $status -lt 500 -and $status -ne 408
+        if ($attempt -eq 3 -or $permanentFailure) {
+            throw "Could not read release metadata from GitHub: $($_.Exception.Message)"
+        }
+        Start-Sleep -Seconds $attempt
+    }
+}
 $latest = $releaseList |
     Where-Object { -not $_.draft -and $_.published_at } |
     Sort-Object -Property { [datetimeoffset] $_.published_at } -Descending |

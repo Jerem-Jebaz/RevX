@@ -106,3 +106,14 @@ jobs:
       - run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
       - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- -D warnings
       - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features real-boot -- -D warnings
+      - name: Package portable Windows editions
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          rustup component add llvm-tools-preview
+          bash scripts/package-release.sh x86_64-windows v0.0.0-ci
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: dist-x86_64-windows
+          path: dist/*.zip
