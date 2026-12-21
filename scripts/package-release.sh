@@ -30,6 +30,10 @@ case "$target" in
     ;;
 esac
 
+mkdir -p dist
+scratch=$(mktemp -d dist/.revx-package.XXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+
 for edition in safe boot-enabled; do
   cli_flags=()
   desktop_flags=()
@@ -59,7 +63,8 @@ assert windows_plan["execution_enabled"] is False, windows_plan
 PY
   (cd apps/desktop && npx --yes pnpm@10.18.3 tauri build --no-bundle "${target_flags[@]}" "${desktop_flags[@]}" -- --locked)
   name="nousb-${tag}-$target$suffix"
-  mkdir -p "dist/$name"
+  staged="$scratch/$name"
+  mkdir -p "$staged"
   desktop_binary="apps/desktop/src-tauri/target/$release_dir/$desktop"
   if [ "$target" = x86_64-windows ]; then
     for binary_path in "$cli" "$desktop_binary"; do
@@ -71,16 +76,16 @@ PY
     done
   fi
   cp "$cli" "$desktop_binary" \
-    README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md docs/PHYSICAL_TESTING.md "dist/$name/"
+    README.md LICENSE-APACHE LICENSE-MIT CHANGELOG.md docs/SAFETY_MODEL.md docs/PHYSICAL_TESTING.md "$staged/"
   loader="apps/desktop/src-tauri/target/$release_dir/WebView2Loader.dll"
   if [ "$archive" = "zip" ] && [ -f "$loader" ]; then
-    cp "$loader" "dist/$name/"
+    cp "$loader" "$staged/"
   fi
   if [ "$archive" = "zip" ]; then
-    (cd dist && 7z a "$name.zip" "$name" >/dev/null)
+    (cd "$scratch" && 7z a "$name.zip" "$name" >/dev/null)
   else
-    cp apps/desktop/src-tauri/icons/icon.png "dist/$name/revx-icon.png"
-    tar -C dist -czf "dist/$name.tar.gz" "$name"
+    cp apps/desktop/src-tauri/icons/icon.png "$staged/revx-icon.png"
+    tar -C "$scratch" -czf "$scratch/$name.tar.gz" "$name"
   fi
-  rm -rf "dist/$name"
+  mv -f -- "$scratch/$name.$archive" "dist/$name.$archive"
 done
