@@ -112,6 +112,10 @@ jobs:
         run: |
           rustup component add llvm-tools-preview
           bash scripts/package-release.sh x86_64-windows v0.0.0-ci
+      - name: Test portable Windows editions with interrupted metadata responses
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/tests/windows-launcher.ps1 -ArchiveDirectory dist -ReleaseTag v0.0.0-ci
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:

@@ -22,7 +22,7 @@ case "$target" in
     target_flags=(--target "$triple")
     release_dir="$triple/release"
     export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
-    objdump="$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-objdump.exe"
+    objdump="$(cygpath -u "$(rustc --print sysroot)")/lib/rustlib/$triple/bin/llvm-objdump.exe"
     ;;
   *)
     echo "Unsupported release target: $target" >&2

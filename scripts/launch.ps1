@@ -43,10 +43,18 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
         if ([string]$response.Content -notmatch '^\s*\[') {
             throw 'Expected a JSON array of releases.'
         }
-        $releaseList = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
+        try {
+            $releaseList = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
+        } catch {
+            throw 'GitHub returned invalid release JSON.'
+        }
         break
     } catch {
-        $status = [int]$_.Exception.Response.StatusCode
+        $errorResponse = $_.Exception.PSObject.Properties['Response']
+        $status = 0
+        if ($errorResponse -and $errorResponse.Value) {
+            $status = [int]$errorResponse.Value.StatusCode
+        }
         $permanentFailure = $status -ge 400 -and $status -lt 500 -and $status -ne 408
         if ($attempt -eq 3 -or $permanentFailure) {
             throw "Could not read release metadata from GitHub: $($_.Exception.Message)"
