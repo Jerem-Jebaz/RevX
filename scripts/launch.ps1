@@ -23,44 +23,40 @@ if (-not $isX64Windows) {
 
 $repo = 'jebarson-caleb/RevX'
 $curlOptions = @('-q', '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--proto-redir', '=https')
-$metadataHeaders = @{ Accept = 'application/vnd.github+json' }
+$metadataHeaders = @()
 if ($env:REVX_GITHUB_TOKEN) {
-    $metadataHeaders.Authorization = "Bearer $env:REVX_GITHUB_TOKEN"
+    $metadataHeaders = @('--header', "Authorization: Bearer $env:REVX_GITHUB_TOKEN")
 }
-$metadataRequest = @{
-    Uri = "https://api.github.com/repos/$repo/releases?per_page=100"
-    Headers = $metadataHeaders
-    UseBasicParsing = $true
-    MaximumRedirection = 0
-    TimeoutSec = 20
-    ErrorAction = 'Stop'
-}
-# Keep the JSON response in PowerShell. Native stdout capture can yield partial or
-# empty metadata in Windows PowerShell even when curl reports a successful exit.
-for ($attempt = 1; $attempt -le 3; $attempt++) {
-    try {
-        $response = Invoke-WebRequest @metadataRequest
-        if ([string]$response.Content -notmatch '^\s*\[') {
-            throw 'Expected a JSON array of releases.'
-        }
+# Use curl's proxy settings, but read the response from a file. Windows
+# PowerShell's native stdout capture can return partial or empty JSON.
+$metadataPath = [IO.Path]::GetTempFileName()
+try {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            $releaseList = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
+            [IO.File]::WriteAllText($metadataPath, '')
+            curl.exe @curlOptions @metadataHeaders --max-time 20 --output $metadataPath "https://api.github.com/repos/$repo/releases?per_page=100"
+            if ($LASTEXITCODE -ne 0) {
+                throw "curl exit code $LASTEXITCODE"
+            }
+            $metadata = [IO.File]::ReadAllText($metadataPath)
+            if ($metadata -notmatch '^\s*\[') {
+                throw 'Expected a JSON array of releases.'
+            }
+            try {
+                $releaseList = ConvertFrom-Json -InputObject $metadata -ErrorAction Stop
+            } catch {
+                throw 'GitHub returned invalid release JSON.'
+            }
+            break
         } catch {
-            throw 'GitHub returned invalid release JSON.'
+            if ($attempt -eq 3) {
+                throw "Could not read release metadata from GitHub: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds $attempt
         }
-        break
-    } catch {
-        $errorResponse = $_.Exception.PSObject.Properties['Response']
-        $status = 0
-        if ($errorResponse -and $errorResponse.Value) {
-            $status = [int]$errorResponse.Value.StatusCode
-        }
-        $permanentFailure = $status -ge 400 -and $status -lt 500 -and $status -ne 408
-        if ($attempt -eq 3 -or $permanentFailure) {
-            throw "Could not read release metadata from GitHub: $($_.Exception.Message)"
-        }
-        Start-Sleep -Seconds $attempt
     }
+} finally {
+    Remove-Item -LiteralPath $metadataPath -Force
 }
 $latest = $releaseList |
     Where-Object { -not $_.draft -and $_.published_at } |

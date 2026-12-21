@@ -26,30 +26,30 @@ $metadata = ConvertTo-Json -Depth 5 -InputObject @(
     @{ tag_name = 'v1.0.0'; draft = $false; published_at = '2025-01-01T00:00:00Z' }
 )
 
-$state = @{ Requests = 0; Downloads = 0 }
-function Invoke-WebRequest {
-    param($Uri, $Headers, [switch] $UseBasicParsing, $MaximumRedirection, $TimeoutSec)
-    if ($Uri -cne 'https://api.github.com/repos/jebarson-caleb/RevX/releases?per_page=100' -or
-        -not $UseBasicParsing -or $MaximumRedirection -ne 0 -or $TimeoutSec -le 0) {
-        throw 'Unexpected release metadata request.'
-    }
-    $state.Requests++
-    $content = switch ($state.Requests % 3) {
-        1 { '' }
-        2 { '[{"tag_name":"v0.0.0' }
-        0 { $metadata }
-    }
-    [pscustomobject]@{ Content = $content }
-}
+$state = @{ Requests = 0; Downloads = 0; MetadataPath = $null }
 function curl.exe {
+    $outputIndex = [Array]::IndexOf($args, '--output')
+    if ($outputIndex -lt 0) { throw 'Expected a curl output path.' }
+    $outputPath = $args[$outputIndex + 1]
+    if ($args[-1] -ceq 'https://api.github.com/repos/jebarson-caleb/RevX/releases?per_page=100') {
+        $state.Requests++
+        $content = switch ($state.Requests % 3) {
+            1 { '' }
+            2 { '[{"tag_name":"v0.0.0' }
+            0 { $metadata }
+        }
+        if ([IO.File]::ReadAllText($outputPath) -ne '') { throw 'Metadata output file was not reset.' }
+        [IO.File]::WriteAllText($outputPath, $content)
+        $state.MetadataPath = $outputPath
+        $global:LASTEXITCODE = 0
+        return
+    }
     $assetName = [IO.Path]::GetFileName($args[-1])
     if ($args[-1] -cne "$repoUrl/$ReleaseTag/$assetName" -or $assetName -cnotin $assets.name) {
         throw 'The launcher selected the wrong release or asset.'
     }
-    $outputIndex = [Array]::IndexOf($args, '--output')
-    if ($outputIndex -lt 0) { throw 'Expected an archive output path.' }
     $state.Downloads++
-    Copy-Item -LiteralPath (Join-Path $archiveRoot $assetName) -Destination $args[$outputIndex + 1]
+    Copy-Item -LiteralPath (Join-Path $archiveRoot $assetName) -Destination $outputPath
     $global:LASTEXITCODE = 0
 }
 # The mocked requests return empty and truncated metadata before the full response.
@@ -60,7 +60,9 @@ function Start-Sleep {
 $tempRoot = [IO.Path]::GetTempPath()
 $before = @(Get-ChildItem -LiteralPath $tempRoot -Directory -Filter 'revx-*' | Sort-Object Name | ForEach-Object Name)
 $safe = & $launcher -Doctor | ConvertFrom-Json
+if (Test-Path -LiteralPath $state.MetadataPath) { throw 'Safe launcher left a metadata file.' }
 $boot = & $launcher -Doctor -BootEnabled | ConvertFrom-Json
+if (Test-Path -LiteralPath $state.MetadataPath) { throw 'Boot-enabled launcher left a metadata file.' }
 if ($safe.real_boot_adapters -ne 'disabled' -or $boot.real_boot_adapters -ne 'compiled-in') {
     throw 'The launcher did not run the expected editions.'
 }
