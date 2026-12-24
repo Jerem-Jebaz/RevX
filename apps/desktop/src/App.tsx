@@ -399,7 +399,7 @@ function BootOnce() {
                     : data.ram_copy
                       ? data.recipe.family === "casper"
                         ? "yes (toram)"
-                        : data.recipe.family === "nixos"
+                        : data.recipe.family === "nix_os"
                           ? "yes (copytoram)"
                           : "yes (rd.live.ram=1)"
                       : "no (keeps reading ISO from disk)"
