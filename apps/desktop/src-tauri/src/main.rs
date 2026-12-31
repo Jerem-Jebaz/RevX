@@ -402,13 +402,9 @@ async fn image_download(
             return Err(format!("typed confirmation must be exactly \"{expected}\""));
         }
         let dir = project_dir()?;
-        let download = nousb_core::download_artifact_with_progress(
-            &dir,
-            &profile,
-            &mut |event| {
-                let _ = on_progress.send(event);
-            },
-        )
+        let download = nousb_core::download_artifact_with_progress(&dir, &profile, &mut |event| {
+            let _ = on_progress.send(event);
+        })
         .map_err(error_text)?;
         write_journal_entry(
             &dir,
