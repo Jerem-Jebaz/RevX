@@ -20,6 +20,8 @@ sha2 = "0.10.9"
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 
 [features]
+single-disk = []
+vm-blank-staging = []
 default = []
 real-windows-boot = []
 real-linux-boot = []

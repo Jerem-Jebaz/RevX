@@ -179,7 +179,11 @@ pub fn linux_host_boot_facts(
         .ok()
         .and_then(|text| parse_df_available_bytes(&text));
     let esp = crate::mounted_esp();
-    let separate_staging_disk = is_separate_staging_disk(runner, &row, esp.as_deref());
+    let separate_staging_disk = is_separate_staging_disk(runner, &row, esp.as_deref())
+        && (row.fstype != "vfat"
+            || runner
+                .run_checked("lsblk", &["-ndo", "PARTTYPE", &device])
+                .is_ok_and(|s| windows_data_partition(&s)));
     let missing_windows_setup_tools = if row.fstype == "vfat" {
         ["mount", "umount", "wimlib-imagex"]
             .into_iter()
@@ -209,6 +213,16 @@ pub fn linux_host_boot_facts(
         missing_windows_setup_tools,
         missing_tools,
     })
+}
+
+// WinPE does not assign a drive letter to an EFI system partition.
+/// Accept GPT Basic Data or an ordinary MBR FAT32 partition.
+#[cfg(any(target_os = "linux", test))]
+fn windows_data_partition(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7" | "0xb" | "0xc" | "0x0b" | "0x0c"
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -593,6 +607,18 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn winpe_needs_a_visible_data_partition() {
+        assert!(windows_data_partition(
+            "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n"
+        ));
+        assert!(windows_data_partition("0x0c"));
+        assert!(!windows_data_partition(
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+        ));
+        assert!(!windows_data_partition("0xef"));
+        assert!(!windows_data_partition(""));
+    }
     use nousb_core::{EspMount, HostBootBackend, ScriptedCommandRunner};
     use std::cell::RefCell;
     use std::rc::Rc;

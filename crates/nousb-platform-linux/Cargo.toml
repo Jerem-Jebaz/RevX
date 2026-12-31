@@ -12,5 +12,7 @@ publish.workspace = true
 nousb-core = { path = "../nousb-core" }
 
 [features]
+single-disk = ["real-linux-boot", "nousb-core/single-disk"]
+vm-blank-staging = ["real-linux-boot", "nousb-core/vm-blank-staging"]
 default = []
 real-linux-boot = []

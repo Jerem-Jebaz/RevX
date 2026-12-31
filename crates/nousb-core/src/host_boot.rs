@@ -373,6 +373,11 @@ pub struct HostBootPlan {
     pub staging_relative_dir: String,
     #[serde(default)]
     pub staging_uuid: Option<String>,
+    #[serde(default)]
+    pub esp_kernel: bool,
+    /// Disk and partition identity captured before the typed confirmation.
+    #[serde(default)]
+    pub ubuntu_partition: Option<String>,
     pub grub_iso_path: String,
     pub grub_config: String,
     pub write_disk_info: bool,
@@ -438,7 +443,7 @@ impl HostBootPlan {
         for (index, step) in self.steps.iter().enumerate() {
             out.push_str(&format!("  {}. {step}\n", index + 1));
         }
-        out.push_str("Files created (all removed by cleanup):\n");
+        out.push_str("Installer files:\n");
         for file in &self.files {
             out.push_str(&format!(
                 "  [{}] {} <- {}\n",
@@ -495,6 +500,45 @@ pub fn plan_host_one_shot(
     backend: &str,
     execution_enabled: bool,
 ) -> Result<HostBootPlan, NoUsbError> {
+    catalog_plan(
+        profile_id,
+        iso_path,
+        facts,
+        backend,
+        execution_enabled,
+        false,
+    )
+}
+
+#[cfg(feature = "single-disk")]
+pub fn preview_ubuntu_partition(
+    iso_path: &Path,
+    facts: &HostBootFacts,
+    execution_enabled: bool,
+) -> Result<HostBootPlan, NoUsbError> {
+    if facts.os_name != "windows" || facts.staging_volume_encrypted != Some(true) {
+        return Err(NoUsbError::UnsafeExecution(
+            "Requires an encrypted Windows source volume".into(),
+        ));
+    }
+    catalog_plan(
+        "ubuntu-24.04-desktop",
+        iso_path,
+        facts,
+        "windows-bcdedit-bootsequence",
+        execution_enabled,
+        true,
+    )
+}
+
+fn catalog_plan(
+    profile_id: &str,
+    iso_path: &Path,
+    facts: &HostBootFacts,
+    backend: &str,
+    execution_enabled: bool,
+    dedicated: bool,
+) -> Result<HostBootPlan, NoUsbError> {
     let profile = find_profile(profile_id)?;
     let manifest = artifact_manifest(profile_id)?;
     let source = BootSource {
@@ -510,7 +554,14 @@ pub fn plan_host_one_shot(
             "run `nousb image download {profile_id}` first, or pass a copy you already have with --iso"
         ),
     };
-    plan_from_source(source, iso_path, facts, backend, execution_enabled)
+    plan_from_source(
+        source,
+        iso_path,
+        facts,
+        backend,
+        execution_enabled,
+        dedicated,
+    )
 }
 
 /// Plans a one-shot boot of a Linux live ISO the user supplies (profile id `custom`). The
@@ -544,7 +595,7 @@ pub fn plan_host_one_shot_custom(
         placeholder_paths: vec![],
         missing_hint: "pass an existing Linux live ISO with --iso".into(),
     };
-    plan_from_source(source, iso_path, facts, backend, execution_enabled)
+    plan_from_source(source, iso_path, facts, backend, execution_enabled, false)
 }
 
 fn validate_user_sha256(expected_sha256: Option<&str>) -> Result<String, NoUsbError> {
@@ -681,7 +732,14 @@ pub fn plan_windows_setup_target(
     facts: &HostBootFacts,
     backend: &str,
 ) -> HostBootPlan {
-    windows_setup_plan(iso, String::new(), facts, backend, false)
+    windows_setup_plan(
+        iso,
+        String::new(),
+        facts,
+        backend,
+        false,
+        WindowsStage::Existing,
+    )
 }
 
 fn plan_windows_setup(
@@ -697,6 +755,30 @@ fn plan_windows_setup(
         facts,
         backend,
         boot_enabled,
+        WindowsStage::Existing,
+    ))
+}
+
+enum WindowsStage {
+    Existing,
+    #[cfg(any(feature = "vm-blank-staging", feature = "single-disk"))]
+    NewPartition,
+}
+
+/// A preparation preview only. Arming always requires fresh, mounted FAT32 facts.
+#[cfg(any(feature = "vm-blank-staging", feature = "single-disk"))]
+pub fn preview_new_windows_stage(
+    iso: &Path,
+    sha256: Option<&str>,
+    facts: &HostBootFacts,
+) -> Result<HostBootPlan, NoUsbError> {
+    Ok(windows_setup_plan(
+        Some(iso),
+        validate_user_sha256(sha256)?,
+        facts,
+        "linux-efibootmgr-bootnext",
+        true,
+        WindowsStage::NewPartition,
     ))
 }
 
@@ -715,6 +797,7 @@ fn windows_setup_plan(
     facts: &HostBootFacts,
     backend: &str,
     boot_enabled: bool,
+    stage: WindowsStage,
 ) -> HostBootPlan {
     let mut blockers = Vec::new();
     let mut iso_facts = None;
@@ -744,7 +827,9 @@ fn windows_setup_plan(
         execution_enabled,
     );
     blockers.extend(host_blockers);
-    blockers.extend(windows_staging_blockers(facts, iso_size_bytes));
+    if matches!(stage, WindowsStage::Existing) {
+        blockers.extend(windows_staging_blockers(facts, iso_size_bytes));
+    }
     let staging_uuid = fat_uuid(facts.staging_uuid.as_deref());
 
     let token = format!("{WINDOWS_TARGET_PROFILE_ID}-{}", now_stamp());
@@ -776,6 +861,8 @@ fn windows_setup_plan(
         staging_volume_root: facts.staging_volume_root.clone(),
         staging_relative_dir: String::new(),
         staging_uuid,
+        ubuntu_partition: None,
+        esp_kernel: false,
         grub_iso_path: String::new(),
         grub_config: String::new(),
         write_disk_info: false,
@@ -818,7 +905,7 @@ fn windows_staging_blockers(facts: &HostBootFacts, iso_size: u64) -> Vec<String>
         || !matches!(facts.staging_filesystem.as_deref(), Some("vfat" | "fat32"))
         || fat_uuid(facts.staging_uuid.as_deref()).is_none()
     {
-        blockers.push("Windows Setup requires an existing FAT32 partition on a disk separate from the running system".into());
+        blockers.push("Windows Setup requires an existing FAT32 partition on a disk separate from the running system. Use a visible data partition, since Windows Setup hides EFI system partitions.".into());
     } else if !fs::read_dir(&facts.staging_volume_root)
         .is_ok_and(|mut entries| entries.next().is_none())
     {
@@ -846,6 +933,7 @@ fn plan_from_source(
     facts: &HostBootFacts,
     backend: &str,
     execution_enabled: bool,
+    dedicated: bool,
 ) -> Result<HostBootPlan, NoUsbError> {
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
@@ -922,8 +1010,13 @@ fn plan_from_source(
         );
     }
 
-    let (host_blockers, host_warnings) =
-        host_preflight(facts, recipe.family, iso_size_bytes, execution_enabled);
+    let (host_blockers, host_warnings) = media_preflight(
+        facts,
+        recipe.family,
+        iso_size_bytes,
+        execution_enabled,
+        dedicated,
+    );
     blockers.extend(host_blockers);
     warnings.extend(host_warnings);
 
@@ -964,30 +1057,58 @@ fn plan_from_source(
             "rd.systemd.mount-extra=/dev/disk/by-uuid/{uuid}:/run/nousb-media:vfat:ro"
         ));
     }
-    let grub_config = render_grub_config(
+    // Casper normally asks to remove a DVD on shutdown. The pinned desktop
+    // image was copied to RAM and has no removable medium to eject.
+    if cfg!(feature = "single-disk")
+        && pinned
+        && source.profile_id == "ubuntu-24.04-desktop"
+        && facts.os_name == "windows"
+        && ram_copy
+        && recipe.family == LiveBootFamily::Casper
+        && !recipe.kernel_args.iter().any(|arg| arg == "noprompt")
+    {
+        recipe.kernel_args.insert(0, "noprompt".into());
+    }
+    let esp_kernel = dedicated || requires_esp_kernel(facts, recipe.family);
+    let grub_config = render_live_config(
         &source.title,
         &recipe,
         &grub_iso_path,
         &grub_marker_path,
         ram_copy,
+        esp_kernel,
     );
     let write_disk_info = recipe.family == LiveBootFamily::Casper;
     let casper_detach = recipe.family == LiveBootFamily::Casper && ram_copy;
 
-    let mut files = vec![
-        PlannedFile {
-            location: "staging".into(),
-            relative_path: format!("{staging_relative_dir}/{}", source.filename),
-            source: format!("verified copy of {}", iso_path.display()),
-            size_bytes: Some(iso_size_bytes),
-        },
-        PlannedFile {
+    let mut files = vec![PlannedFile {
+        location: "staging".into(),
+        relative_path: format!("{staging_relative_dir}/{}", source.filename),
+        source: format!("verified copy of {}", iso_path.display()),
+        size_bytes: Some(iso_size_bytes),
+    }];
+    if esp_kernel {
+        warnings.push("Secure Boot may prevent GRUB from reading NTFS. The EFI partition must have space for the kernel and initramfs plus 64 MiB. Casper reads the ISO from NTFS.".into());
+        for (path, name) in esp_payload(&recipe) {
+            files.push(PlannedFile {
+                location: "esp".into(),
+                relative_path: format!("EFI/{HOST_BOOT_ESP_DIR}/{name}"),
+                source: format!("ISO {path}"),
+                size_bytes: if usable {
+                    Some(payload_size(iso_path, path)?)
+                } else {
+                    None
+                },
+            });
+        }
+    } else {
+        files.push(PlannedFile {
             location: "staging".into(),
             relative_path: format!("{staging_relative_dir}/{marker_name}"),
             source: "generated marker that GRUB searches for".into(),
             size_bytes: None,
-        },
-    ];
+        });
+    }
     for &(iso_file, name, _) in loaders {
         files.push(PlannedFile {
             location: "esp".into(),
@@ -1097,6 +1218,8 @@ fn plan_from_source(
         staging_volume_root: facts.staging_volume_root.clone(),
         staging_relative_dir,
         staging_uuid,
+        ubuntu_partition: None,
+        esp_kernel,
         grub_iso_path,
         grub_config,
         write_disk_info,
@@ -1117,6 +1240,15 @@ fn host_preflight(
     family: LiveBootFamily,
     iso_size_bytes: u64,
     execution_enabled: bool,
+) -> (Vec<String>, Vec<String>) {
+    media_preflight(facts, family, iso_size_bytes, execution_enabled, false)
+}
+fn media_preflight(
+    facts: &HostBootFacts,
+    family: LiveBootFamily,
+    iso_size_bytes: u64,
+    execution_enabled: bool,
+    dedicated: bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
@@ -1147,6 +1279,7 @@ fn host_preflight(
         ));
     }
     match facts.staging_volume_encrypted {
+        Some(true) if dedicated => {},
         Some(true) => blockers.push(format!(
             "staging volume {} is encrypted; GRUB and the live initramfs cannot read BitLocker/LUKS volumes. Choose an unencrypted volume with --staging-root",
             facts.staging_volume_root.display()
@@ -1171,7 +1304,7 @@ fn host_preflight(
         let fs_lower = fs_name.to_ascii_lowercase();
         if !matches!(
             fs_lower.as_str(),
-            "ntfs" | "ext4" | "ext3" | "ext2" | "btrfs" | "xfs" | "vfat" | "fat32" | "exfat"
+            "ntfs" | "ext4" | "ext3" | "ext2" | "btrfs" | "xfs" | "vfat" | "fat32"
         ) {
             blockers.push(format!(
                 "staging filesystem {fs_name} is not known to be readable by the official GRUB"
@@ -1189,7 +1322,7 @@ fn host_preflight(
         }
         if fs_lower == "ntfs" && family == LiveBootFamily::Dracut {
             blockers.push(
-                "dracut live images cannot loop-mount an ISO from NTFS; stage it on an ext4/FAT/exFAT volume with --staging-root".into(),
+                "dracut live images cannot loop-mount an ISO from NTFS; stage it on an ext4/FAT volume with --staging-root".into(),
             );
         }
         if fs_lower == "ntfs" && family == LiveBootFamily::Casper {
@@ -1269,12 +1402,57 @@ fn read_recipe_from_iso(iso_path: &Path) -> Result<LiveBootRecipe, NoUsbError> {
     )))
 }
 
+fn requires_esp_kernel(facts: &HostBootFacts, family: LiveBootFamily) -> bool {
+    family == LiveBootFamily::Casper
+        && facts.secure_boot != SecureBootState::Disabled
+        && facts
+            .staging_filesystem
+            .as_deref()
+            .is_some_and(|fs| fs.eq_ignore_ascii_case("ntfs"))
+}
+
+fn esp_payload(recipe: &LiveBootRecipe) -> impl Iterator<Item = (&str, String)> {
+    std::iter::once((recipe.kernel.as_str(), "vmlinuz".to_owned())).chain(
+        recipe
+            .initrds
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (path.as_str(), format!("initrd-{i}"))),
+    )
+}
+
+fn payload_size(path: &Path, file: &str) -> Result<u64, NoUsbError> {
+    let mut iso = super::open_iso(path)?;
+    super::find_iso_entry(&mut iso, file)
+        .filter(|e| e.is_file())
+        .map(|e| u64::from(e.file_size()))
+        .ok_or_else(|| NoUsbError::Verification(format!("missing live boot file {file}")))
+}
+
 pub fn render_grub_config(
     title: &str,
     recipe: &LiveBootRecipe,
     grub_iso_path: &str,
     grub_marker_path: &str,
     ram_copy: bool,
+) -> String {
+    render_live_config(
+        title,
+        recipe,
+        grub_iso_path,
+        grub_marker_path,
+        ram_copy,
+        false,
+    )
+}
+
+fn render_live_config(
+    title: &str,
+    recipe: &LiveBootRecipe,
+    grub_iso_path: &str,
+    grub_marker_path: &str,
+    ram_copy: bool,
+    esp_kernel: bool,
 ) -> String {
     let mut ours = if recipe.family == LiveBootFamily::NixOs {
         Vec::new()
@@ -1304,12 +1482,39 @@ pub fn render_grub_config(
     if !inserted {
         args.extend(ours);
     }
-    let mut initrds = recipe
-        .initrds
-        .iter()
-        .map(|path| format!("(loop){path}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let (setup, kernel, mut initrds) = if esp_kernel {
+        let prefix = format!("($root)/EFI/{HOST_BOOT_ESP_DIR}");
+        (
+            String::new(),
+            format!("{prefix}/vmlinuz"),
+            esp_payload(recipe)
+                .skip(1)
+                .map(|(_, name)| format!("{prefix}/{name}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    } else {
+        let setup = format!(
+            r#"    search --no-floppy --set=nousb_root --file {grub_marker_path}
+    if [ -z "$nousb_root" ]; then
+        echo 'Staging disk unavailable. Check firmware disk visibility and filesystem support.'
+        sleep 5
+        reboot
+    fi
+    loopback loop ($nousb_root){grub_iso_path}
+"#
+        );
+        (
+            setup,
+            format!("(loop){}", recipe.kernel),
+            recipe
+                .initrds
+                .iter()
+                .map(|path| format!("(loop){path}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
     if recipe.family == LiveBootFamily::NixOs {
         initrds.push_str(&format!(" ($root)/{NIXOS_INITRD_OVERLAY}"));
     } else if recipe.family == LiveBootFamily::Casper && ram_copy {
@@ -1322,16 +1527,13 @@ set timeout=10\n\
 set default=0\n\
 \n\
 menuentry \"{title} - live (NoUSB one-shot)\" {{\n\
-\x20   search --no-floppy --set=nousb_root --file {grub_marker_path}\n\
-\x20   loopback loop ($nousb_root){grub_iso_path}\n\
-\x20   linux (loop){kernel} {args}\n\
+{setup}    linux {kernel} {args}\n\
 \x20   initrd {initrds}\n\
 }}\n\
 \n\
 menuentry \"Cancel and reboot to the installed OS\" {{\n\
 \x20   reboot\n\
 }}\n",
-        kernel = recipe.kernel,
         args = args.join(" "),
     )
 }
@@ -1347,6 +1549,15 @@ pub struct EspMount {
 /// Platform operations the transaction needs. Real implementations live in the platform
 /// crates behind `real-*-boot` features; [`FakeHostBootBackend`] backs the tests.
 pub trait HostBootBackend {
+    fn stage_ubuntu_partition(
+        &mut self,
+        _plan: &HostBootPlan,
+        _backup: &Path,
+    ) -> Result<String, NoUsbError> {
+        Err(NoUsbError::UnsafeExecution(
+            "Single-disk preparation is not enabled".into(),
+        ))
+    }
     fn name(&self) -> &'static str;
     fn facts(&mut self, staging_root: &Path) -> Result<HostBootFacts, NoUsbError>;
     fn backup_boot_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, NoUsbError>;
@@ -1529,7 +1740,22 @@ fn arm_with_extractor(
     }
     // Re-check live facts with whatever elevation the caller now has.
     let facts = backend.facts(&plan.staging_volume_root)?;
-    if plan.recipe.family == LiveBootFamily::Casper
+    if plan.ubuntu_partition.is_some()
+        && (!cfg!(feature = "single-disk")
+            || facts.os_name != "windows"
+            || facts.staging_volume_encrypted != Some(true)
+            || plan.host_os != "windows"
+            || plan.profile_id != "ubuntu-24.04-desktop"
+            || !plan.ram_copy
+            || !plan.esp_kernel
+            || plan.iso_verification != IsoVerification::Pinned)
+    {
+        return Err(NoUsbError::UnsafeExecution(
+            "Invalid dedicated media plan".into(),
+        ));
+    }
+    if plan.ubuntu_partition.is_none()
+        && plan.recipe.family == LiveBootFamily::Casper
         && confirmation
             != live_arm_confirmation_phrase(&plan.profile_id, plan.recipe.family, &facts)
     {
@@ -1537,14 +1763,20 @@ fn arm_with_extractor(
             "staging disk separation changed after planning; preview the plan again and use its confirmation phrase".into(),
         ));
     }
-    let (mut blockers, _) = host_preflight(
+    let (mut blockers, _) = media_preflight(
         &facts,
         plan.recipe.family,
         plan.iso_size_bytes,
         plan.execution_enabled,
+        plan.ubuntu_partition.is_some(),
     );
     if plan.target_kind == BootTargetKind::WindowsSetup {
         blockers.extend(windows_staging_blockers(&facts, plan.iso_size_bytes));
+    }
+    if plan.esp_kernel
+        != (plan.ubuntu_partition.is_some() || requires_esp_kernel(&facts, plan.recipe.family))
+    {
+        blockers.push("staging filesystem or Secure Boot changed; create a new plan".into());
     }
     if !blockers.is_empty() {
         return Err(NoUsbError::UnsafeExecution(format!(
@@ -1601,6 +1833,7 @@ fn arm_with_extractor(
                 Err(_) => HostBootPhase::Failed,
             };
             let note = match &undo {
+                Ok(()) if plan.ubuntu_partition.is_some()=>format!("Boot preparation failed: {error}. EFI changes rolled back. Disk resizing and installer partitions are retained."),
                 Ok(()) => format!("failed and rolled back: {error}"),
                 Err(undo_error) => {
                     format!("failed: {error}; rollback incomplete: {undo_error}")
@@ -1628,13 +1861,24 @@ fn run_arm_steps(
     let mount = backend.mount_esp()?;
     state.esp_mount = Some(mount.clone());
     save_state(base_dir, state, &format!("ESP at {}", mount.path.display()))?;
-    let needed: u64 = 64 * 1024 * 1024;
-    if let Some(free) = backend.esp_free_bytes(&mount)? {
+    let mut needed: u64 = 64 * 1024 * 1024;
+    let available = backend.esp_free_bytes(&mount)?;
+    if plan.esp_kernel {
+        if available.is_none() {
+            return Err(NoUsbError::UnsafeExecution(
+                "cannot verify EFI partition free space".into(),
+            ));
+        }
+        for (path, _) in esp_payload(&plan.recipe) {
+            needed = needed.saturating_add(payload_size(&plan.iso_path, path)?);
+        }
+    }
+    if let Some(free) = available {
         if free < needed {
             return Err(NoUsbError::UnsafeExecution(format!(
                 "ESP has {} MiB free; at least {} MiB is required",
                 free / (1024 * 1024),
-                needed / (1024 * 1024)
+                needed.div_ceil(1024 * 1024)
             )));
         }
     }
@@ -1688,43 +1932,61 @@ fn run_arm_steps(
         ),
     )?;
 
-    // Staging volume: NoUSB/<token>/<iso> plus the marker GRUB searches for.
-    let staging_parent = plan.staging_volume_root.join(HOST_BOOT_STAGING_DIR);
-    if !staging_parent.exists() {
-        fs::create_dir(&staging_parent)?;
-        state.created_dirs.push(staging_parent.clone());
-    }
-    let staging_dir = plan
-        .staging_volume_root
-        .join(relative_native(&plan.staging_relative_dir));
-    fs::create_dir(&staging_dir)?;
-    state.created_dirs.push(staging_dir.clone());
-    save_state(base_dir, state, "staging directory created")?;
+    let mut config = plan.grub_config.clone();
+    if plan.ubuntu_partition.is_some() {
+        save_state(
+            base_dir,
+            state,
+            "Preparing dedicated ISO partition. The new partition persists after cleanup.",
+        )?;
+        let guid = backend.stage_ubuntu_partition(plan, &backup_dir)?;
+        config = config.replace("REVX_PARTUUID", &guid);
+        save_state(
+            base_dir,
+            state,
+            &format!("Verified installer partition {guid}"),
+        )?;
+    } else {
+        // Staging volume: NoUSB/<token>/<iso> plus the marker GRUB searches for.
+        let staging_parent = plan.staging_volume_root.join(HOST_BOOT_STAGING_DIR);
+        if !staging_parent.exists() {
+            fs::create_dir(&staging_parent)?;
+            state.created_dirs.push(staging_parent.clone());
+        }
+        let staging_dir = plan
+            .staging_volume_root
+            .join(relative_native(&plan.staging_relative_dir));
+        fs::create_dir(&staging_dir)?;
+        state.created_dirs.push(staging_dir.clone());
+        save_state(base_dir, state, "staging directory created")?;
 
-    let iso_copy = staging_dir.join(&plan.iso_filename);
-    state.created_files.push(iso_copy.clone());
-    save_state(base_dir, state, "copying ISO")?;
-    copy_create_new(&plan.iso_path, &iso_copy)?;
-    let copied = sha256_file(&iso_copy)?;
-    if copied != source_sha256 {
-        return Err(NoUsbError::Verification(format!(
-            "ISO copy hash {copied} does not match the source's {source_sha256}"
-        )));
+        let iso_copy = staging_dir.join(&plan.iso_filename);
+        state.created_files.push(iso_copy.clone());
+        save_state(base_dir, state, "copying ISO")?;
+        copy_create_new(&plan.iso_path, &iso_copy)?;
+        let copied = sha256_file(&iso_copy)?;
+        if copied != source_sha256 {
+            return Err(NoUsbError::Verification(format!(
+                "ISO copy hash {copied} does not match the source's {source_sha256}"
+            )));
+        }
+        if !plan.esp_kernel {
+            let marker_name = plan
+                .grub_config
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("search --no-floppy --set=nousb_root --file ")
+                })
+                .and_then(|path| path.rsplit('/').next())
+                .ok_or_else(|| NoUsbError::InvalidInput("plan has no GRUB marker".into()))?
+                .to_string();
+            let marker = staging_dir.join(marker_name);
+            write_create_new(&marker, plan.id.as_bytes())?;
+            state.created_files.push(marker);
+        }
+        save_state(base_dir, state, "ISO copied and verified")?;
     }
-    let marker_name = plan
-        .grub_config
-        .lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("search --no-floppy --set=nousb_root --file ")
-        })
-        .and_then(|path| path.rsplit('/').next())
-        .ok_or_else(|| NoUsbError::InvalidInput("plan has no GRUB marker".into()))?
-        .to_string();
-    let marker = staging_dir.join(marker_name);
-    write_create_new(&marker, plan.id.as_bytes())?;
-    state.created_files.push(marker);
-    save_state(base_dir, state, "ISO copied and verified")?;
 
     let mount = backend.mount_esp()?;
     state.esp_mount = Some(mount.clone());
@@ -1744,7 +2006,14 @@ fn run_arm_steps(
     } else {
         &ISO_LOADERS[..]
     };
-    for &(iso_file, name, required) in loaders {
+    let payload = esp_payload(&plan.recipe)
+        .filter(|_| plan.esp_kernel)
+        .collect::<Vec<_>>();
+    for (iso_file, name, required) in loaders.iter().copied().chain(
+        payload
+            .iter()
+            .map(|(path, name)| (*path, name.as_str(), true)),
+    ) {
         let relative = format!("{loader_dir_rel}/{name}");
         let target = mount.path.join(relative_native(&relative));
         state.esp_files.push(relative.clone());
@@ -1759,10 +2028,7 @@ fn run_arm_steps(
             }
         }
     }
-    let mut generated = vec![(
-        format!("{loader_dir_rel}/grub.cfg"),
-        plan.grub_config.clone(),
-    )];
+    let mut generated = vec![(format!("{loader_dir_rel}/grub.cfg"), config.clone())];
     if plan.write_disk_info {
         for dir in [".disk", "boot", "boot/grub"] {
             let path = mount.path.join(relative_native(dir));
@@ -1775,7 +2041,7 @@ fn run_arm_steps(
             ".disk/info".into(),
             format!("NoUSB one-shot {} {}\n", plan.profile_name, plan.id),
         ));
-        generated.push(("boot/grub/grub.cfg".into(), plan.grub_config.clone()));
+        generated.push(("boot/grub/grub.cfg".into(), config.clone()));
     }
     if plan.recipe.family == LiveBootFamily::Casper && plan.ram_copy {
         state.esp_files.push(CASPER_INITRD_OVERLAY.into());
@@ -1795,7 +2061,7 @@ fn run_arm_steps(
             fs::create_dir(&boot_dir)?;
             state.esp_dirs.push("EFI/BOOT".into());
         }
-        generated.push((NIXOS_GRUB_CONFIG.into(), plan.grub_config.clone()));
+        generated.push((NIXOS_GRUB_CONFIG.into(), config.clone()));
         state.esp_files.push(NIXOS_INITRD_OVERLAY.into());
         save_state(
             base_dir,
@@ -2716,6 +2982,48 @@ mod tests {
     }
 
     #[test]
+    fn secure_boot_ntfs_casper_loads_from_esp_and_cleans_up() {
+        let dir = scratch("ntfs-esp");
+        let iso = dir.join("ubuntu.iso");
+        write_live_iso(&iso, UBUNTU_CFG);
+        let mut host = facts(&dir);
+        host.os_name = "windows".into();
+        host.staging_filesystem = Some("NTFS".into());
+        let plan = plan_host_one_shot_custom(&iso, None, &host, "fake-host-boot", true).unwrap();
+        assert!(plan.ready(), "{:?}", plan.blockers);
+        assert!(plan.grub_config.contains("linux ($root)/EFI/NoUSB/vmlinuz"));
+        assert!(plan
+            .grub_config
+            .contains("initrd ($root)/EFI/NoUSB/initrd-0"));
+        assert!(plan
+            .grub_config
+            .contains(&format!("iso-scan/filename={}", plan.grub_iso_path)));
+        assert!(!plan.grub_config.contains("loopback"));
+        assert!(!plan
+            .files
+            .iter()
+            .any(|f| f.relative_path.ends_with(".marker")));
+        let esp = dir.join("esp");
+        fs::create_dir_all(esp.join("EFI")).unwrap();
+        let mut backend = FakeHostBootBackend::new(host.clone(), esp.clone());
+        arm_host_one_shot(&dir, &plan, &mut backend, &plan.confirmation_phrase).unwrap();
+        let loader = esp.join("EFI/NoUSB");
+        assert_eq!(fs::read(loader.join("vmlinuz")).unwrap(), b"kernel");
+        assert_eq!(fs::read(loader.join("initrd-0")).unwrap(), b"initrd");
+        cleanup_host_one_shot(&dir, &mut backend, CLEANUP_CONFIRMATION_PHRASE).unwrap();
+        assert!(!loader.exists());
+        host.secure_boot = SecureBootState::Disabled;
+        let normal = plan_host_one_shot_custom(&iso, None, &host, "fake-host-boot", true).unwrap();
+        assert!(!normal.esp_kernel);
+        assert!(normal.grub_config.contains("loopback loop"));
+        assert!(normal.grub_config.contains("Staging disk unavailable"));
+        host.staging_filesystem = Some("exFAT".into());
+        let blocked = plan_host_one_shot_custom(&iso, None, &host, "fake-host-boot", true).unwrap();
+        assert!(blocked.blockers.iter().any(|b| b.contains("exFAT")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn custom_iso_is_planned_from_its_own_grub_config_and_armed() {
         let dir = scratch("custom");
         let iso = dir.join("My Distro 1.0.iso");
@@ -3258,6 +3566,24 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "single-disk")]
+    #[test]
+    fn dedicated_source_still_requires_known_encryption_and_elevation() {
+        let mut host = facts(Path::new("C:\\"));
+        host.os_name = "windows".into();
+        host.staging_volume_encrypted = Some(true);
+        let check = |facts: &HostBootFacts, dedicated| {
+            media_preflight(facts, LiveBootFamily::Casper, 1024, true, dedicated).0
+        };
+        assert!(!check(&host, false).is_empty());
+        assert!(check(&host, true).is_empty());
+        host.elevated = false;
+        assert!(!check(&host, true).is_empty());
+        host.elevated = true;
+        host.staging_volume_encrypted = None;
+        assert!(!check(&host, true).is_empty());
+    }
+
     #[test]
     fn missing_efibootmgr_blocks_the_plan() {
         let dir = std::env::temp_dir().join(format!("nousb-hb-tools-{}", std::process::id()));
@@ -3302,6 +3628,23 @@ mod tests {
         assert!(plan.write_disk_info);
         assert!(!plan.ram_copy);
         serde_json::from_str::<serde_json::Value>(&plan.to_json()).unwrap();
+    }
+
+    #[cfg(feature = "single-disk")]
+    #[test]
+    fn ubuntu_desktop_ram_boot_skips_removable_media_prompt_only_with_ram_copy() {
+        let mut host = facts(Path::new("C:\\"));
+        host.os_name = "windows".into();
+        host.staging_volume_encrypted = Some(true);
+        for (mb, ram) in [(14336, true), (4096, false)] {
+            host.memory_total_mb = Some(mb);
+            let plan = preview_ubuntu_partition(Path::new("missing.iso"), &host, true).unwrap();
+            assert_eq!(plan.ram_copy, ram);
+            assert_eq!(
+                plan.grub_config.split_whitespace().any(|x| x == "noprompt"),
+                ram
+            );
+        }
     }
 
     #[test]

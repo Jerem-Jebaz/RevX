@@ -267,6 +267,7 @@ function ImagePanel({ profile, onChanged }: { profile: string; onChanged: () => 
 
 function BootOnce() {
   const [profile, setProfile] = useState("ubuntu-24.04-desktop");
+  const [restartNow, setRestartNow] = useState(true);
   const [stagingRoot, setStagingRoot] = useState("");
   const [isos, setIsos] = useState<Record<string, string>>({});
   const [picking, setPicking] = useState(false);
@@ -291,6 +292,7 @@ function BootOnce() {
       if (path !== null) {
         setIsos((previous) => ({ ...previous, [target]: path }));
         if (path !== isos[target]) setSha256("");
+        else if (target === profile) plan.refresh();
         setPhrase("");
       }
     } catch (reason) {
@@ -302,7 +304,9 @@ function BootOnce() {
   const status = useBridge<HostBootState | null>(bridge.hostBootStatus);
   const run = (action: Promise<HostBootState>, done: string) => {
     setBusy(true);
-    setMessage("Working... copying and hashing a multi-gigabyte image takes several minutes.");
+    setMessage(done === "Cleanup finished" ? "Cleaning up boot files…" : windows
+      ? "Preparing Windows Setup. Keep power connected during the restart and offline disk checks."
+      : "Preparing and verifying the installer. Windows may need to finish encryption first.");
     action
       .then((state) => {
         setMessage(`${done} (${state.phase})`);
@@ -320,15 +324,15 @@ function BootOnce() {
   const data = sourceSettled && !plan.loading ? plan.data : null;
   const pending = status.data && ["preparing", "armed", "failed"].includes(status.data.phase);
   const armable = data?.execution_enabled;
-  const confirmationPhrase = pending
-    ? CLEANUP_PHRASE
-    : data?.execution_enabled && data.blockers.length === 0 ? data.confirmation_phrase : null;
+  const offlineResize = profile === "windows-11" && data?.confirmation_phrase.startsWith("SHRINK ");
+  const restart = offlineResize || restartNow;
+  const bootPhrase = data && data.confirmation_phrase + (restart ? " AND RESTART" : "");
   const restartPhrase = status.data?.phase === "armed" && `RESTART INTO ${status.data.profile_id}`;
   return (
     <section>
       <SectionHead
         title="Boot Once Into an Installer"
-        detail={message ?? status.error ?? plan.error ?? (data ? "Restart after arming to boot the installer once." : "Checking boot readiness…")}
+        detail={message ?? status.error ?? plan.error ?? (data ? "Review the plan before preparing the installer." : "Checking boot readiness…")}
         risk={pending ? "Transaction pending" : data && !status.loading && !status.error
           ? (data.blockers.length === 0 && data.execution_enabled ? "Ready" : `${data.blockers.length} blocker(s)`)
           : undefined}
@@ -365,15 +369,16 @@ function BootOnce() {
           </label>
         </p>
       )}
-      <p>
+      <details>
+        <summary>Choose a staging volume manually</summary>
         <label>
           Staging volume root{" "}
-          <input value={stagingRoot} disabled={busy} placeholder="default: system volume" onChange={(event) => {
+          <input value={stagingRoot} disabled={busy} placeholder="Automatic" onChange={(event) => {
             setStagingRoot(event.target.value);
             setPhrase("");
           }} />
         </label>
-      </p>
+      </details>
       {status.data && (
         <table>
           <tbody>
@@ -389,6 +394,7 @@ function BootOnce() {
             <tbody>
               <Row name="Target" value={data.profile_name} />
               <Row name="ISO" value={data.iso_path || "none"} />
+              <Row name="Staging volume" value={data.staging_volume_root} />
               <Row name="ISO identity" value={data.iso_verification.replace("_", " ")} />
               <Row name="Staging volume" value={data.staging_volume_root || "unknown"} />
               <Row
@@ -420,7 +426,7 @@ function BootOnce() {
           <ol>{data.steps.map((step) => <li key={step}>{step}</li>)}</ol>
           {armable && (
             <>
-              <h3>Files created (all removed by cleanup)</h3>
+              <h3>Installer files</h3>
               <ul>{data.files.map((file) => <li key={file.location + file.relative_path}>[{file.location}] {file.relative_path}</li>)}</ul>
               {data.grub_config && <><h3>Generated GRUB configuration</h3><pre>{data.grub_config}</pre></>}
             </>
@@ -429,6 +435,17 @@ function BootOnce() {
           <ul>{data.recovery.map((line) => <li key={line}>{line}</li>)}</ul>
           {!armable && <p className="muted">This target is plan-only.</p>}
         </>
+      )}
+      {!pending && armable && data && data.blockers.length === 0 && (
+        <p>
+          <label>
+            <input type="checkbox" checked={restart} disabled={busy || offlineResize}
+              onChange={(event) => { setRestartNow(event.target.checked); setPhrase(""); }} />
+            Restart automatically after preparation
+          </label>
+          {restart && <strong> Save your work first. The computer will restart without another prompt.</strong>}
+          {bootPhrase && <ConfirmationField expected={bootPhrase} action="to confirm" value={phrase} disabled={busy} onChange={setPhrase} />}
+        </p>
       )}
       {pending ? (
         <>
@@ -465,19 +482,11 @@ function BootOnce() {
           </p>
         </>
       ) : armable && data ? (
-        <>
-          {confirmationPhrase && (
-            <p>
-              <ConfirmationField expected={confirmationPhrase} action="to confirm"
-                value={phrase} disabled={busy} onChange={setPhrase} />
-            </p>
-          )}
-          <button className="copy"
-            disabled={!isLive() || busy || picking || status.loading || !!status.error || !data.execution_enabled || data.blockers.length > 0 || phrase !== data.confirmation_phrase}
-            onClick={() => run(bridge.hostBootArm(profile, phrase, source), "Armed. Restart to boot the installer once.")}>
-            Arm one-shot boot
-          </button>
-        </>
+        <button className="copy"
+          disabled={!isLive() || busy || picking || status.loading || !!status.error || !data.execution_enabled || data.blockers.length > 0 || phrase !== bootPhrase}
+          onClick={() => run(bridge.hostBootArm(profile, phrase, { ...source, stagingRoot: data.staging_volume_root }), restart ? "Restart requested." : "Armed. Restart to boot the installer once.")}>
+          {restart ? "Prepare and restart" : "Arm one-shot boot"}
+        </button>
       ) : null}
     </section>
   );

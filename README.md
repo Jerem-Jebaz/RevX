@@ -6,6 +6,8 @@ NoUSB downloads a pinned official installer image, verifies its exact size, SHA-
 
 > **Status: pre-release, physical testing.** Default builds and standard release archives support inspection, verification, planning, and simulation. Use a release archive labeled `boot-enabled` or explicitly build the real boot backend to arm a one-time installer boot. Elevation, a passing preflight, and a typed confirmation phrase are required. See [Physical Testing](docs/PHYSICAL_TESTING.md).
 
+The opt-in [single-disk desktop build](docs/PHYSICAL_TESTING.md#experimental-one-disk-desktop-builds) can prepare installer space automatically on supported Windows and Ubuntu layouts. Resizing is permanent. This experimental feature has only been tested in a VM.
+
 ## What works today
 
 | | Default build | `real-*-boot` build |
@@ -21,6 +23,8 @@ NoUSB downloads a pinned official installer image, verifies its exact size, SHA-
 | Disposable-VM evidence (QEMU/OVMF one-shot, fallback, power-loss matrix) | yes | yes |
 
 The v0.1.2 desktop app completed **Nobara 44 → Windows 11 25H2 → NixOS 26.11** in a disposable UEFI VM. Use the boot-enabled archive for the OS you are currently running. Open **Boot once**, select the target and ISO, and review the preflight before arming. Use **Restart into installer** after the app confirms the one-time entry. The official installer handles disk selection, partitioning, and installation. [Hardware requirements and VM verification](docs/PHYSICAL_TESTING.md#v012-desktop-switch-verification)
+
+In the current source build, **Prepare and restart** uses a single typed confirmation ending in `AND RESTART`. Save your work first. RevX verifies the one-time firmware selection before restarting. Uncheck automatic restart to arm only. For Ubuntu on Windows, the desktop checks available fixed drives automatically and shows the selected staging volume in the preview.
 
 ## Launch RevX without installing it
 

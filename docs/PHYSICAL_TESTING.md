@@ -14,14 +14,35 @@ This guide covers testing NoUSB's host one-shot boot on real hardware. Read all 
 
 Firmware consumes the one-shot selector at the next boot, so every boot after that returns to the current OS. `nousb boot cleanup` deletes the entry, the ESP files, and the ISO copy. Each transaction step is recorded in `.nousb/host-boot/state.json` and in the operation journal.
 
-What it does **not** do: it never partitions, formats, resizes, or decrypts anything; never changes the default boot entry or boot order; never installs an OS by itself; and never touches Secure Boot keys. Installing (or not) is your choice inside the official installer.
+The default and standard boot-enabled builds leave partition layouts, filesystems, encryption settings, persistent boot order and Secure Boot keys alone. The optional QEMU test feature described below can initialize a designated blank virtual disk. The official installer handles OS installation and disk selection after boot.
+
+## Experimental one-disk desktop builds
+
+The desktop feature `single-disk` enables resizing on supported PCs. It is off in default and standard boot-enabled releases. Build with `pnpm tauri build --features single-disk` in `apps/desktop`. This path changes partition sizes permanently and can lose data if interrupted. Use a restorable backup, keep recovery keys available, and test on a disposable machine first.
+
+In the elevated app, open **Boot once**, choose the target and ISO, leave the staging override empty, and review the plan. Type the displayed phrase including the resize amount, disk identifier and restart suffix when shown. Press **Prepare and restart**. Keep power connected throughout preparation and shutdown. The installer still asks for license acceptance, installation destination and other choices. Never erase the Windows installer partition while Setup is using it.
+
+| Direction | Automatic preparation and limits |
+| --- | --- |
+| Windows 11 to Ubuntu Desktop 24.04 | The ordinary path uses readable storage when available. For an encrypted NTFS C: on one healthy GPT disk, the app waits up to 30 minutes for ongoing encryption, checks Windows shrink limits, then releases 8 GiB and verifies the pinned image on the new partition. Requires 16 GiB free after obtaining the ISO, at least 32 GiB left on C:, 512-byte logical sectors, enough RAM for the live image and sufficient EFI space for the kernel, initramfs and reserve. Does not suspend BitLocker. |
+| Ubuntu to Windows 11 | One fixed GPT disk, 512-byte logical sectors, EFI partition 1 and aligned plain ext4 root partition 2 with 4 KiB blocks. Requires at least 40 GiB total on root and 24 GiB available after obtaining the ISO. The app builds a FAT32 image, splits the WIM when needed and verifies it. A temporary shutdown environment checks and shrinks unmounted root by 10 GiB, then creates and verifies partition 3 before requesting a single UEFI boot. LVM and encrypted roots are unsupported. |
+
+Use trusted media. The Windows ISO digest is optional and should be checked against Microsoft's published value. Ubuntu needs systemd, Python 3, busybox, wimtools, dosfstools, efibootmgr, fdisk, util-linux and e2fsprogs. The local Ubuntu package declares these dependencies.
+
+**Recovery limits** — Boot cleanup cannot undo a resize. The Windows path saves a layout inventory with the boot backups. Ubuntu retains `/var/lib/revx-single` with the original and planned maps, firmware inventory and staging image. The partition and an inactive firmware entry can remain after the one-shot boot. Returning to Ubuntu after exiting Setup does not automatically enable another resize. If the offline step fails, check the actual filesystem size and partition map before recovery. Never restore a partition map blindly.
+
+The packaged Windows ZIP and Ubuntu DEB completed both installer handoffs on the same 64 GiB QEMU disk under Secure Boot. Windows 11 Enterprise Evaluation was replaced by Ubuntu Desktop 24.04.4 and then installed again from that Ubuntu desktop. Each handoff required one typed confirmation after elevation and ISO selection. No separate installer disk, firmware selection or manual host partition setup was used.
+
+The installers still required interaction. VM automation selected the install destinations, handled the license and account screens and acknowledged the Ubuntu media-removal prompt. Windows Setup treated ext4 as unknown. On this disposable VM we removed the Ubuntu partitions inside Setup and selected the resulting unallocated space while preserving REVXSETUP. Windows first-run setup resumed after a VM interruption and used the local test-account answer file with Sysprep. The 10 GiB staging volume remained visible as D: after installation. Never assume another machine uses the same partition numbers or drive letters.
+
+The tested packages predate the merge with main and follow-up fixes, including the Casper noprompt option. The follow-up builds were compiled and unit-tested separately. Physical hardware, active BitLocker protection, unattended installation and recovery from power loss during a resize remain unverified.
 
 ## Support matrix
 
 | Host | Target | Status |
 | --- | --- | --- |
-| Windows 10/11, UEFI, unencrypted staging volume | Ubuntu 24.04.4 Desktop/Server (casper) | Implemented. **Physical test needed:** casper must mount NTFS from its initramfs to find the ISO |
-| Windows 10/11, UEFI | Fedora 44 (dracut) | Blocked on NTFS (dracut cannot loop-mount from NTFS); use an exFAT/FAT32/ext4 staging volume with `--staging-root` |
+| Windows 10/11, UEFI, unencrypted staging volume | Ubuntu 24.04.4 Desktop/Server (casper) | Secure Boot with NTFS tested through the Ubuntu Desktop live session in QEMU. Physical testing still needed. |
+| Windows 10/11, UEFI | Fedora 44 (dracut) | Blocked on NTFS (dracut cannot loop-mount from NTFS); use a FAT32 (ISO under 4 GiB) or ext4 staging volume with `--staging-root` |
 | Linux, UEFI, ext4/btrfs/xfs root without LUKS | Ubuntu 24.04.4, Fedora 44 | Implemented. The full `nousb boot arm` → one boot → return → `cleanup` cycle passes in disposable VMs from Ubuntu, Fedora, and Debian (see below). Needs `efibootmgr` installed; the plan blocks without it |
 | Windows or Linux, UEFI | Your own Linux live ISO (`custom`) | Supports casper (Ubuntu family), dracut (Fedora family), and compatible NixOS media. |
 | Windows 11, UEFI, FAT32 staging, Secure Boot disabled | NixOS 26.11 graphical (`custom`) | Verified on the same disposable VM as the Nobara-to-Windows test. The Windows desktop stages the ISO, writes an initramfs mount override, and selects the ISO's GRUB loader through the one-time firmware entry. |
@@ -31,6 +52,22 @@ What it does **not** do: it never partitions, formats, resizes, or decrypts anyt
 | macOS | any | Out of scope |
 
 The Boot Once view lists readiness checks for the selected installer and staging volume.
+
+### Ubuntu Desktop with Secure Boot and NTFS
+
+The boot-enabled Windows desktop checks the system volume first. If that plan fails, it checks other fixed drives for an eligible Casper staging volume. Review the selected volume before typing the confirmation. A manual choice overrides discovery. Encrypted drives remain blocked.
+
+With Secure Boot enabled or unknown, RevX copies the kernel and initramfs from the ISO into its own EFI directory. The EFI partition needs their combined size plus 64 MiB free. GRUB reads those files directly and Casper locates the ISO on NTFS. RevX refuses exFAT staging because loader support is unverified.
+
+In a disposable QEMU run, Ubuntu GRUB reported an unknown filesystem when reading NTFS with the saved Windows Secure Boot variables. With the new boot path, the Windows desktop selected a separate NTFS volume automatically because the system drive was BitLocker-encrypted. One confirmation staged the ISO and restarted into Ubuntu 24.04.4 Desktop. The installed system subsequently cold booted from ext4 with Secure Boot enabled. Physical machines still need testing.
+
+### QEMU return trip to Windows
+
+The ordinary Linux build requires an existing empty FAT32 data partition on a separate disk. Windows Setup hides EFI system partitions. A hidden installer disk can produce a missing-driver prompt even when the controller is supported. RevX checks for GPT Microsoft Basic Data or MBR FAT32 before staging.
+
+The Linux desktop feature `vm-blank-staging` is exclusively for disposable QEMU tests. It enables real boot changes and adds a separate confirmation for creating a GPT and FAT32 filesystem on a 12 GiB QEMU SATA disk with serial `REVXBLANK12`. The app checks the device identity, holds it exclusively and reads every byte before writing. Nonzero data blocks preparation. It mounts the new volume and reruns the Windows Setup planner before copying files. Cleanup leaves the partition layout in place.
+
+The test used Ubuntu Noble's wimlib tools bundled with the app. Selecting the Windows 11 ISO and typing `FORMAT REVXBLANK12 AND BOOT ONCE INTO windows-11 AND RESTART` triggered preparation, WIM splitting, verification and a one-time firmware boot. Neither test required boot menu input. App launch still requires OS elevation, and the installer has its own interactive steps.
 
 ## Where the ISO comes from
 
@@ -166,7 +203,7 @@ File a "Physical test report" issue with:
 | --- | --- |
 | Installer did not start, PC went straight back to the OS | The one-shot selector was consumed or ignored. Run cleanup and report the firmware model |
 | GRUB prompt (`grub>`) or a GRUB error | Type `reboot`. Firmware returns to the default OS. Report the error text |
-| "Unable to find a medium containing a live file system" | casper could not read the staging volume (likely NTFS). Reboot, run cleanup, and retry with an exFAT/FAT32/ext4 `--staging-root` |
+| "Unable to find a medium containing a live file system" | casper could not read the staging volume (likely NTFS). Reboot, run cleanup, and retry with a FAT32 (ISO under 4 GiB) or ext4 `--staging-root` |
 | Secure Boot violation | Firmware rejected the loader. Reboot to the default OS and report it. Never disable Secure Boot just for NoUSB |
 | PC keeps booting the installer | Pick your OS in the firmware boot menu, then run cleanup. On Windows, `bcdedit /enum firmware` shows the entry, and `bcdedit /delete {id}` removes it |
 | Windows will not boot | Boot any recovery media and run `bcdedit /import <backup>\bcd-store.bak`, or use Startup Repair |

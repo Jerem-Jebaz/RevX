@@ -4482,3 +4482,9 @@ post_boot_instructions = "None"
         fs::remove_dir_all(base_dir).unwrap();
     }
 }
+
+#[cfg(any(feature = "vm-blank-staging", feature = "single-disk"))]
+pub use host_boot::preview_new_windows_stage;
+
+#[cfg(feature = "single-disk")]
+pub use host_boot::preview_ubuntu_partition;
