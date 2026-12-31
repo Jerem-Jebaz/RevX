@@ -6,7 +6,7 @@ NoUSB downloads a pinned official installer image, verifies its exact size, SHA-
 
 > **Status: pre-release, physical testing.** Default builds and standard release archives support inspection, verification, planning, and simulation. Use a release archive labeled `boot-enabled` or explicitly build the real boot backend to arm a one-time installer boot. Elevation, a passing preflight, and a typed confirmation phrase are required. See [Physical Testing](docs/PHYSICAL_TESTING.md).
 
-The opt-in [single-disk desktop build](docs/PHYSICAL_TESTING.md#experimental-one-disk-desktop-builds) can prepare installer space automatically on supported Windows and Ubuntu layouts. Resizing is permanent. This experimental feature has only been tested in a VM.
+**Need automatic partition resizing?** Neither v0.1.4 no-install download includes it. The standard edition previews changes. The `boot-enabled` edition can stage and boot an installer using existing space. For automatic resizing, use the [experimental single-disk build](#experimental-single-disk-build).
 
 ## What works today
 
@@ -68,6 +68,20 @@ launcher=$(curl -fsSL --proto '=https' --proto-redir '=https' https://raw.github
 Share your PC model, current OS, target OS, and what happened, even if it worked. Use GitHub Issues for launcher problems. [Physical test report](https://github.com/jebarson-caleb/RevX/issues/new?template=physical_test_report.yml) · [GitHub Issues](https://github.com/jebarson-caleb/RevX/issues)
 
 After rebooting back into the original OS, use the same boot-enabled command to open RevX and use **Clean up**. The Linux launcher keeps RevX state in `${XDG_DATA_HOME:-$HOME/.local/share}/NoUSB`. Windows uses `%LOCALAPPDATA%\NoUSB`. Set `NOUSB_PROJECT_DIR` to resume state from an existing RevX workspace.
+
+## Experimental single-disk build
+
+On supported Windows 11 and Ubuntu layouts, the desktop app can create installer space on the system disk. **Resizing is permanent.** Boot cleanup cannot reverse it. This path has only been tested in a VM. Check the [disk requirements and recovery limits](docs/PHYSICAL_TESTING.md#experimental-one-disk-desktop-builds) and make a restorable backup first.
+
+With Rust, pnpm and the Tauri build prerequisites installed, run these commands from the repository root on your current OS.
+
+```sh
+cd apps/desktop
+pnpm install --frozen-lockfile
+pnpm tauri build --features single-disk
+```
+
+Open the built app with administrator privileges. In **Boot once**, choose the target and ISO, leave the staging override empty, and review the proposed disk changes. Save your work, type the displayed confirmation ending in `AND RESTART`, then select **Prepare and restart**. The app handles staging and reboot. The OS installer still asks you to choose a destination and complete setup.
 
 ## Physical testing, short version
 
