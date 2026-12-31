@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-31
+
+- The desktop app can prepare an installer and restart with one typed confirmation. Installer choices and elevation remain interactive.
+- Windows checks alternative staging volumes automatically. Reselecting an ISO refreshes the preflight checks.
+- Experimental single-disk preparation is available through the explicit `single-disk` source build. It permanently resizes supported partitions and remains disabled in standard release archives. See [physical testing](docs/PHYSICAL_TESTING.md).
+
 ## [0.1.3] - 2026-12-20
 
 ### Fixed
