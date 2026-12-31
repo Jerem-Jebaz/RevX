@@ -188,6 +188,25 @@ pub fn windows_host_boot_facts(staging_root: &Path) -> Result<HostBootFacts, NoU
     Ok(facts)
 }
 
+/// Only consider fixed, lettered local volumes. The normal planner still checks
+/// encryption, capacity, filesystem and every other blocker before selection.
+#[cfg(target_os = "windows")]
+pub fn alternative_staging_roots() -> Vec<PathBuf> {
+    let Ok(output) = super::powershell_probe(
+        "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Sort-Object FreeSpace -Descending | ForEach-Object { $_.DeviceID }"
+    ).output() else { return Vec::new() };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let system = default_windows_staging_root();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| validate_staging_root(Path::new(line.trim())).ok())
+        .map(PathBuf::from)
+        .filter(|root| !root.as_os_str().eq_ignore_ascii_case(system.as_os_str()))
+        .collect()
+}
+
 /// The default staging root: the system drive (`C:\`).
 pub fn default_windows_staging_root() -> PathBuf {
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -325,6 +344,14 @@ mod backend {
             }
         }
 
+        #[cfg(all(target_os = "windows", feature = "single-disk"))]
+        fn stage_ubuntu_partition(
+            &mut self,
+            plan: &nousb_core::HostBootPlan,
+            backup: &Path,
+        ) -> Result<String, NoUsbError> {
+            crate::single::stage(plan, backup)
+        }
         fn backup_boot_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, NoUsbError> {
             let store = dir.join("bcd-store.bak");
             let store_text = store.to_string_lossy().into_owned();

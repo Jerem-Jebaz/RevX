@@ -9,8 +9,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+sha2 = { version="0.10", optional=true }
 nousb-core = { path = "../nousb-core" }
 
 [features]
+single-disk = ["real-windows-boot","dep:sha2","nousb-core/single-disk"]
 default = []
 real-windows-boot = []

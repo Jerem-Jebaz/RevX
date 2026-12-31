@@ -2737,3 +2737,6 @@ recovery_partition=1
         assert!(windows_to_docker_wsl_path(Path::new("\\\\server\\share\\file.fd")).is_err());
     }
 }
+
+#[cfg(all(target_os = "windows", feature = "single-disk"))]
+pub mod single;

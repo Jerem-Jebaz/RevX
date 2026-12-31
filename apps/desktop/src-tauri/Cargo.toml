@@ -23,6 +23,8 @@ tauri-plugin-dialog = "=2.8.4"
 
 # Off by default. `real-boot` compiles the host one-shot backend for physical testing.
 [features]
+single-disk = ["real-boot", "nousb-platform-windows/single-disk","nousb-platform-linux/single-disk"]
+vm-blank-staging = ["real-boot", "nousb-platform-linux/vm-blank-staging"]
 default = []
 real-boot = [
     "nousb-core/real-windows-boot",

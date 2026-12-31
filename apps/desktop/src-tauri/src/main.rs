@@ -290,7 +290,35 @@ fn build_host_boot_plan(
     let dir = project_dir()?;
     let iso = iso.filter(|path| !path.is_empty()).map(PathBuf::from);
     let sha256 = given(sha256);
-    let root = given(staging_root)
+    let requested = given(staging_root);
+    #[cfg(target_os = "windows")]
+    let automatic = requested.is_none();
+    #[cfg(all(target_os = "linux", feature = "vm-blank-staging"))]
+    if profile == "windows-11" {
+        use nousb_platform_linux::vm_stage;
+        if let Some(path) = iso.as_deref() {
+            if requested.as_deref().is_none_or(|s| s == vm_stage::ROOT)
+                && !std::path::Path::new(vm_stage::ROOT).exists()
+            {
+                return vm_stage::preview(
+                    path,
+                    sha256.as_deref(),
+                    &host_boot_facts(std::path::Path::new("/"))?,
+                );
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "single-disk"))]
+    if profile == "windows-11" && requested.as_deref().is_none_or(|s| s == "/") {
+        if let Some(path) = iso.as_deref() {
+            return nousb_platform_linux::single::preview(
+                path,
+                sha256.as_deref(),
+                &host_boot_facts(std::path::Path::new("/"))?,
+            );
+        }
+    }
+    let root = requested
         .map(PathBuf::from)
         .unwrap_or_else(default_staging_root);
     let facts = host_boot_facts(&root)?;
@@ -299,16 +327,53 @@ fn build_host_boot_plan(
     } else {
         "linux-efibootmgr-bootnext"
     };
-    nousb_core::plan_host_boot(
-        &dir,
-        profile,
-        iso.as_deref(),
-        sha256.as_deref(),
-        &facts,
-        backend,
-        real_boot_compiled(),
-    )
-    .map_err(error_text)
+    let preview = |facts: &nousb_core::HostBootFacts| {
+        nousb_core::plan_host_boot(
+            &dir,
+            profile,
+            iso.as_deref(),
+            sha256.as_deref(),
+            facts,
+            backend,
+            real_boot_compiled(),
+        )
+        .map_err(error_text)
+    };
+    let plan = preview(&facts)?;
+    #[cfg(target_os = "windows")]
+    if automatic
+        && !plan.ready()
+        && plan.execution_enabled
+        && facts.elevated
+        && plan.recipe.family == nousb_core::LiveBootFamily::Casper
+    {
+        for candidate in nousb_platform_windows::alternative_staging_roots() {
+            let Ok(other) = host_boot_facts(&candidate) else {
+                continue;
+            };
+            if let Ok(candidate_plan) = preview(&other) {
+                if candidate_plan.ready() {
+                    return Ok(candidate_plan);
+                }
+            }
+        }
+    }
+    #[cfg(all(target_os = "windows", feature = "single-disk"))]
+    if profile == "ubuntu-24.04-desktop"
+        && facts.elevated
+        && plan.execution_enabled
+        && facts.staging_volume_encrypted == Some(true)
+        && root.to_string_lossy().eq_ignore_ascii_case("C:\\")
+        && plan.iso_path.is_file()
+    {
+        let projected =
+            nousb_core::preview_ubuntu_partition(&plan.iso_path, &facts, real_boot_compiled())
+                .map_err(error_text)?;
+        if projected.ready() {
+            return nousb_platform_windows::single::preview(projected);
+        }
+    }
+    Ok(plan)
 }
 
 /// Read-only: whether the profile's pinned image is on disk, partly downloaded, or absent.
@@ -410,10 +475,49 @@ async fn host_boot_arm(
     blocking(move || {
         let dir = project_dir()?;
         let plan = build_host_boot_plan(&profile, staging_root, iso, sha256)?;
+        #[cfg(all(target_os = "linux", feature = "single-disk"))]
+        if profile == "windows-11" && plan.staging_volume_root == std::path::Path::new("/") {
+            if nousb_core::load_host_boot_state(&dir)
+                .map_err(error_text)?
+                .is_some_and(|s| s.needs_cleanup())
+            {
+                return Err("Clean up the previous transaction first".into());
+            }
+            return nousb_platform_linux::single::prepare(&plan, &confirmation);
+        }
         let mut backend = real_backend()?;
-        nousb_core::arm_host_one_shot(&dir, &plan, backend.as_mut(), &confirmation)
-            .map(|state| state.to_json())
-            .map_err(error_text)
+        let restart = confirmation.strip_suffix(" AND RESTART");
+        let phrase = restart.unwrap_or(&confirmation);
+        #[cfg(all(target_os = "linux", feature = "vm-blank-staging"))]
+        let (plan, phrase) = if nousb_platform_linux::vm_stage::is_preparation(&plan) {
+            if nousb_core::load_host_boot_state(&dir)
+                .map_err(error_text)?
+                .is_some_and(|s| s.needs_cleanup())
+            {
+                return Err("Clean up the previous transaction first".into());
+            }
+            let boot_phrase = nousb_platform_linux::vm_stage::prepare(&plan, phrase)?;
+            let mounted = nousb_core::plan_host_boot(
+                &dir,
+                &profile,
+                Some(&plan.iso_path),
+                (!plan.iso_sha256.is_empty()).then_some(plan.iso_sha256.as_str()),
+                &host_boot_facts(&plan.staging_volume_root)?,
+                backend.name(),
+                real_boot_compiled(),
+            )
+            .map_err(error_text)?;
+            (mounted, boot_phrase)
+        } else {
+            (plan, phrase)
+        };
+        let state = nousb_core::arm_host_one_shot(&dir, &plan, backend.as_mut(), phrase)
+            .map_err(error_text)?;
+        if restart.is_some() {
+            restart_armed(&state, backend.as_mut())
+                .map_err(|err| format!("Boot armed but restart failed. {err}"))?;
+        }
+        Ok(state.to_json())
     })
     .await
 }
@@ -442,26 +546,37 @@ async fn host_boot_restart(confirmation: String) -> CommandResult {
         if confirmation != expected {
             return Err(format!("typed confirmation must be exactly \"{expected}\""));
         }
-        let pending = backend.pending_one_shot().map_err(error_text)?;
-        if state.backend != backend.name() || pending.is_none() || pending != state.entry_id {
-            return Err(
-                "The firmware no longer has RevX's installer selected for the next boot.".into(),
-            );
-        }
-        let (program, arguments): (&str, &[&str]) = if cfg!(target_os = "windows") {
-            ("shutdown.exe", &["/r", "/t", "0"])
-        } else {
-            ("systemctl", &["reboot"])
-        };
-        nousb_core::CommandRunner::run_checked(
-            &mut nousb_core::SystemCommandRunner,
-            program,
-            arguments,
-        )
-        .map_err(error_text)?;
+        restart_armed(&state, backend.as_mut())?;
         Ok("null".into())
     })
     .await
+}
+
+fn restart_armed(
+    state: &nousb_core::HostBootState,
+    backend: &mut dyn nousb_core::HostBootBackend,
+) -> Result<(), String> {
+    if !state.armed || state.phase != nousb_core::HostBootPhase::Armed {
+        return Err("RevX has no armed installer".into());
+    }
+    let pending = backend.pending_one_shot().map_err(error_text)?;
+    if state.backend != backend.name() || pending.is_none() || pending != state.entry_id {
+        return Err(
+            "The firmware no longer has RevX's installer selected for the next boot.".into(),
+        );
+    }
+    let (program, arguments): (&str, &[&str]) = if cfg!(target_os = "windows") {
+        ("shutdown.exe", &["/r", "/t", "0"])
+    } else {
+        ("systemctl", &["reboot"])
+    };
+    nousb_core::CommandRunner::run_checked(
+        &mut nousb_core::SystemCommandRunner,
+        program,
+        arguments,
+    )
+    .map_err(error_text)?;
+    Ok(())
 }
 
 fn main() {

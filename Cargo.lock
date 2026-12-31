@@ -1325,6 +1325,7 @@ name = "nousb-platform-windows"
 version = "0.1.3"
 dependencies = [
  "nousb-core",
+ "sha2",
 ]
 
 [[package]]

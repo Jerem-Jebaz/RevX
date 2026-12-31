@@ -330,3 +330,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "vm-blank-staging"))]
+pub mod vm_stage;
+
+#[cfg(all(feature = "single-disk", target_os = "linux"))]
+pub mod single;
